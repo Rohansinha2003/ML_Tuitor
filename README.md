@@ -1,4 +1,4 @@
-# DeepNova
+# MLVerse
 
 A learning studio for machine learning and AI: 29 lessons across eight modules, interactive labs, guided projects, and interview practice. Guests can learn without an account, and signing in syncs progress across devices.
 

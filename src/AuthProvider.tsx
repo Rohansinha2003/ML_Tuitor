@@ -10,6 +10,10 @@ export type SafeUser = {
   name: string
   email: string
   avatarUrl: string | null
+  emailVerified: boolean
+  /** How the learner signs in, such as "Email and password" or "Google". */
+  signInMethod: string
+  createdAt: string
 }
 
 type AuthContextValue = {
@@ -35,11 +39,11 @@ const palettes = {
 
 function appearanceFor(theme: Theme) {
   return {
-    variables: { ...palettes[theme], fontFamily: "'DM Sans', sans-serif", fontFamilyButtons: "'DM Sans', sans-serif", fontSize: '15px', borderRadius: '6px' },
+    variables: { ...palettes[theme], fontFamily: "'DM Sans', sans-serif", fontFamilyButtons: "'DM Sans', sans-serif", borderRadius: '6px' },
     elements: {
       headerTitle: { fontFamily: "'Fraunces', serif", fontWeight: 500, fontSize: '22px' },
       cardBox: { boxShadow: 'var(--shadow)', border: '1px solid var(--line)' },
-      userButtonAvatarBox: { width: '30px', height: '30px' },
+      userButtonAvatarBox: { width: '27px', height: '27px' },
     },
     options: { socialButtonsVariant: 'blockButton' as const, logoPlacement: 'none' as const },
   }
@@ -86,8 +90,12 @@ function ClerkAuthBridge({ children }: { children: ReactNode }) {
   const email = user?.primaryEmailAddress?.emailAddress ?? ''
   const name = user?.fullName || user?.username || email.split('@')[0] || 'Learner'
   const avatarUrl = user?.hasImage ? user.imageUrl : null
+  const emailVerified = user?.primaryEmailAddress?.verification?.status === 'verified'
+  const providers = (user?.externalAccounts ?? []).map((account) => account.provider.replace(/^oauth_/, '')).map((name) => name.charAt(0).toUpperCase() + name.slice(1))
+  const signInMethod = [...(user?.passwordEnabled ? ['Email and password'] : []), ...providers].join(', ') || 'Email code'
+  const createdAt = user?.createdAt?.toISOString() ?? ''
   // Stable identity: the learning provider reloads account data whenever this object changes.
-  const safeUser = useMemo<SafeUser | null>(() => id ? { id, name, email, avatarUrl } : null, [id, name, email, avatarUrl])
+  const safeUser = useMemo<SafeUser | null>(() => id ? { id, name, email, avatarUrl, emailVerified, signInMethod, createdAt } : null, [id, name, email, avatarUrl, emailVerified, signInMethod, createdAt])
   const status = unavailable ? 'guest' : !isLoaded || (isSignedIn && !safeUser) ? 'loading' : isSignedIn ? 'authenticated' : 'guest'
   const logout = useCallback(() => clerk.signOut({ redirectUrl: '/' }), [clerk])
 

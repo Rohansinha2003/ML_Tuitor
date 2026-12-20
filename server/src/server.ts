@@ -16,7 +16,7 @@ async function start() {
   const mongoUri = await resolveMongoUri()
   await connectDatabase(mongoUri)
   const server = app.listen(env.PORT, () => {
-    console.info(`DeepNova API listening on port ${env.PORT}`)
+    console.info(`MLVerse API listening on port ${env.PORT}`)
     console.info(`Accounts: ${env.clerkConfigured ? 'Clerk' : 'not configured (guest mode only)'}`)
   })
   let shuttingDown = false
@@ -33,6 +33,6 @@ async function start() {
 }
 
 start().catch((error: unknown) => {
-  console.error('DeepNova API failed to start:', error instanceof Error ? error.message : 'Unknown error')
+  console.error('MLVerse API failed to start:', error instanceof Error ? error.message : 'Unknown error')
   process.exit(1)
 })

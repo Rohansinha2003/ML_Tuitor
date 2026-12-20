@@ -50,7 +50,7 @@ function clerkUser(email = `learner${nextId}@example.com`, { verified = true, na
 beforeAll(async () => {
   mongo = await MongoMemoryServer.create()
   const database = await import('../src/database.js')
-  await database.connectDatabase(mongo.getUri('deepnova-test'))
+  await database.connectDatabase(mongo.getUri('mlverse-test'))
   disconnect = database.disconnectDatabase
   app = (await import('../src/app.js')).app
   User = (await import('../src/models/User.js')).User

@@ -1,10 +1,9 @@
 import type { ReactNode } from 'react'
 import { Link, Navigate, useLocation } from 'react-router-dom'
 import { SignIn, SignUp, UserProfile } from '@clerk/react'
-import { ArrowRight, Cloud, LoaderCircle, LogOut } from 'lucide-react'
+import { ArrowRight, LoaderCircle } from 'lucide-react'
 import { PageIntro } from './pages'
 import { useAuth } from './AuthProvider'
-import { useLearning } from './state'
 
 function AuthShell({ eyebrow, title, description, children }: { eyebrow: string; title: string; description: string; children: ReactNode }) {
   return <div className="page-content auth-page"><PageIntro eyebrow={eyebrow} title={title} description={description} /><div className="auth-clerk">{children}</div></div>
@@ -22,14 +21,14 @@ const loading = <div className="auth-loading" role="status"><LoaderCircle size={
 
 export function LoginPage() {
   const { configured, unavailable } = useAuth()
-  return <AuthShell eyebrow="WELCOME BACK" title="Sign in to your learning space." description="Your lessons, notes, and progress follow you to every device.">
+  return <AuthShell eyebrow="WELCOME BACK" title="Sign in to your learning space." description="Your lessons, notes, and progress stay with your account across devices.">
     {configured && !unavailable ? <SignIn routing="path" path="/login" signUpUrl="/signup" fallback={loading} /> : <AuthUnavailable temporary={unavailable} />}
   </AuthShell>
 }
 
 export function SignupPage() {
   const { configured, unavailable } = useAuth()
-  return <AuthShell eyebrow="START LEARNING" title="Make this space yours." description="A free account keeps your progress, bookmarks, and notes in sync. Anything you did as a guest comes with you.">
+  return <AuthShell eyebrow="START LEARNING" title="Make this space yours." description="Create an account to keep your progress, bookmarks, and notes across devices.">
     {configured && !unavailable ? <SignUp routing="path" path="/signup" signInUrl="/login" fallback={loading} /> : <AuthUnavailable temporary={unavailable} />}
   </AuthShell>
 }
@@ -44,23 +43,9 @@ export function ProtectedRoute({ children }: { children: ReactNode }) {
 
 export function ProfilePage() {
   const { user, logout } = useAuth()
-  const { syncStatus, state } = useLearning()
   if (!user) return null
-  const syncLabel = syncStatus === 'synced' ? 'Progress synced' : syncStatus === 'error' ? 'Sync problem — refresh to retry' : 'Syncing your progress…'
-  return <div className="page-content profile-page">
-    <PageIntro eyebrow="YOUR ACCOUNT" title="Profile and security." description="Manage your name, email addresses, connected accounts, password, and active devices." />
-    <section className="profile-summary">
-      <div className="profile-summary-who">
-        {user.avatarUrl ? <img src={user.avatarUrl} alt="" className="profile-summary-avatar" /> : <span className="profile-summary-avatar">{user.name.slice(0, 1).toUpperCase()}</span>}
-        <div><b>{user.name}</b><small>{user.email}</small></div>
-      </div>
-      <div className="profile-summary-stats">
-        <span><b>{state.completed.length}</b> lessons done</span>
-        <span><b>{state.bookmarks.length}</b> saved</span>
-        <span className={`profile-sync profile-sync-${syncStatus}`}><Cloud size={14} /> {syncLabel}</span>
-      </div>
-      <button className="profile-logout" type="button" onClick={() => void logout()}><LogOut size={14} /> Sign out</button>
-    </section>
+  return <div className="page-content"><PageIntro eyebrow="YOUR ACCOUNT" title="Profile and security." description="Your account details and password controls." /><section className="auth-panel profile-panel"><dl><div><dt>Name</dt><dd>{user.name}</dd></div><div><dt>Email</dt><dd>{user.email}</dd></div><div><dt>Email status</dt><dd>{user.emailVerified ? 'Verified' : 'Not verified'}</dd></div><div><dt>Sign-in</dt><dd>{user.signInMethod}</dd></div><div><dt>Member since</dt><dd>{user.createdAt ? new Date(user.createdAt).toLocaleDateString() : '—'}</dd></div></dl><button className="profile-logout" type="button" onClick={() => void logout()}>Sign out</button></section>
+    {/* Clerk's account manager: name, email addresses, password, connected accounts, and active devices. */}
     <div className="profile-clerk"><UserProfile routing="path" path="/profile" fallback={loading} /></div>
   </div>
 }
