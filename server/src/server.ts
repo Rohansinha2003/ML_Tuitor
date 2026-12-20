@@ -17,8 +17,7 @@ async function start() {
   await connectDatabase(mongoUri)
   const server = app.listen(env.PORT, () => {
     console.info(`DeepNova API listening on port ${env.PORT}`)
-    console.info(`Google sign-in: ${env.googleConfigured ? `enabled, callback ${env.GOOGLE_CALLBACK_URL}` : 'not configured'}`)
-    console.info(`Email delivery: ${env.emailConfigured ? 'enabled' : 'not configured'}`)
+    console.info(`Accounts: ${env.clerkConfigured ? 'Clerk' : 'not configured (guest mode only)'}`)
   })
   let shuttingDown = false
   const shutdown = async () => {

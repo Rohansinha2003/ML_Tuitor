@@ -1,57 +1,50 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import request from 'supertest'
-import jwt from 'jsonwebtoken'
 import { MongoMemoryServer } from 'mongodb-memory-server'
+import type { Request } from 'express'
 
-const profile = { sub: 'google-sub-1', email: 'learner@example.com', email_verified: true, name: 'Google Learner', picture: 'https://example.com/a.png' as string | undefined }
-
-vi.mock('google-auth-library', () => ({
-  OAuth2Client: class {
-    generateAuthUrl({ state }: { state: string }) { return `https://accounts.google.com/o/oauth2/v2/auth?state=${state}` }
-    async getToken(code: string) {
-      if (code === 'bad') throw new Error('invalid_grant')
-      return { tokens: { id_token: 'id-token' } }
-    }
-    async verifyIdToken() { return { getPayload: () => profile } }
+// Stands in for Clerk: a bearer token "user_*" is a valid session for that Clerk user id.
+type ClerkProfile = { email: string; verified: boolean; firstName: string | null; lastName: string | null }
+const clerkUsers = new Map<string, ClerkProfile>()
+vi.mock('@clerk/express', () => ({
+  clerkMiddleware: () => (req: Request & { clerkUserId?: string | null }, _res: unknown, next: () => void) => {
+    const [scheme, token] = (req.get('authorization') ?? '').split(' ')
+    req.clerkUserId = scheme === 'Bearer' && token?.startsWith('user_') && clerkUsers.has(token) ? token : null
+    next()
   },
+  getAuth: (req: Request & { clerkUserId?: string | null }) => ({ userId: req.clerkUserId ?? null }),
+  clerkClient: { users: { getUser: async (id: string) => {
+    const profile = clerkUsers.get(id)!
+    return {
+      id,
+      firstName: profile.firstName,
+      lastName: profile.lastName,
+      username: null,
+      hasImage: false,
+      imageUrl: '',
+      primaryEmailAddressId: 'email_1',
+      emailAddresses: [{ id: 'email_1', emailAddress: profile.email, verification: { status: profile.verified ? 'verified' : 'unverified' } }],
+    }
+  } } },
 }))
 
 process.env.NODE_ENV = 'test'
 process.env.MONGODB_URI = ''
 process.env.CLIENT_ORIGIN = 'http://localhost:5173'
-process.env.JWT_ACCESS_SECRET = 'test-access-secret-that-is-more-than-thirty-two-bytes'
-process.env.JWT_REFRESH_SECRET = 'test-refresh-secret-that-is-more-than-thirty-two-bytes'
-process.env.COOKIE_SECURE = 'false'
-process.env.SMTP_HOST = ''
-process.env.SMTP_USER = ''
-process.env.SMTP_PASSWORD = ''
-process.env.EMAIL_FROM = ''
-process.env.GOOGLE_CLIENT_ID = 'client-id'
-process.env.GOOGLE_CLIENT_SECRET = 'client-secret'
-process.env.GOOGLE_CALLBACK_URL = 'http://localhost:5001/api/auth/google/callback'
+process.env.CLERK_SECRET_KEY = 'sk_test_integration'
+process.env.CLERK_PUBLISHABLE_KEY = 'pk_test_integration'
 
-const origin = 'http://localhost:5173'
 let mongo: MongoMemoryServer
 let app: (typeof import('../src/app.js'))['app']
 let User: (typeof import('../src/models/User.js'))['User']
-let Session: (typeof import('../src/models/Session.js'))['Session']
 let disconnect: () => Promise<void>
 
-const cookieFrom = (response: request.Response, name: string) => {
-  const cookies = response.headers['set-cookie'] as unknown as string[] | undefined
-  return cookies?.find((cookie) => cookie.startsWith(`${name}=`) && !cookie.startsWith(`${name}=;`))?.split(';')[0]
-}
-
-async function signUp(email = 'password@example.com') {
-  const response = await request(app).post('/api/auth/signup').send({ name: 'Learner <b>', email, password: 'correct horse battery', confirmPassword: 'correct horse battery' }).expect(201)
-  return { accessToken: response.body.data.accessToken as string, refresh: cookieFrom(response, 'deepnova_refresh')!, user: response.body.data.user }
-}
-
-async function googleCallback(code = 'good') {
-  const start = await request(app).get('/api/auth/google').query({ returnTo: '/lesson/transformers' }).expect(302)
-  const stateCookie = cookieFrom(start, 'deepnova_google_state')!
-  const state = new URL(start.headers.location).searchParams.get('state')!
-  return request(app).get('/api/auth/google/callback').query({ state, code }).set('Cookie', stateCookie).expect(302)
+let nextId = 0
+function clerkUser(email = `learner${nextId}@example.com`, { verified = true, name = 'Ada Lovelace' } = {}) {
+  const id = `user_${++nextId}`
+  const [firstName, ...rest] = name.split(' ')
+  clerkUsers.set(id, { email, verified, firstName, lastName: rest.join(' ') || null })
+  return { id, auth: { Authorization: `Bearer ${id}` } }
 }
 
 beforeAll(async () => {
@@ -61,8 +54,7 @@ beforeAll(async () => {
   disconnect = database.disconnectDatabase
   app = (await import('../src/app.js')).app
   User = (await import('../src/models/User.js')).User
-  Session = (await import('../src/models/Session.js')).Session
-  await Promise.all([User.init(), Session.init()])
+  await User.init()
 }, 120_000)
 
 afterAll(async () => {
@@ -71,129 +63,54 @@ afterAll(async () => {
 })
 
 beforeEach(async () => {
-  profile.sub = 'google-sub-1'
-  profile.email = 'learner@example.com'
-  profile.email_verified = true
-  await Promise.all([User.deleteMany({}), Session.deleteMany({})])
+  clerkUsers.clear()
+  await User.deleteMany({})
 })
 
-describe('password accounts', () => {
-  it('signs up, signs in, and reports health as connected', async () => {
-    const { accessToken, user } = await signUp()
-    expect(user.hasPassword).toBe(true)
-    const me = await request(app).get('/api/auth/me').set('Authorization', `Bearer ${accessToken}`).expect(200)
-    expect(me.body.data.user.email).toBe('password@example.com')
-    expect(me.body.data.user.hasPassword).toBe(true)
-    await request(app).post('/api/auth/login').send({ email: 'password@example.com', password: 'correct horse battery' }).expect(200)
+describe('Clerk accounts', () => {
+  it('creates a learner record on the first signed-in request and reuses it afterwards', async () => {
+    const { auth } = clerkUser('ada@example.com')
+    const me = await request(app).get('/api/auth/me').set(auth).expect(200)
+    expect(me.body.data.user).toMatchObject({ name: 'Ada Lovelace', email: 'ada@example.com' })
+    await request(app).get('/api/auth/me').set(auth).expect(200)
+    expect(await User.countDocuments({})).toBe(1)
     await request(app).get('/api/health').expect(200)
   })
 
-  it('explains a duplicate signup', async () => {
-    await signUp()
-    const response = await request(app).post('/api/auth/signup').send({ name: 'Again', email: 'password@example.com', password: 'another long password', confirmPassword: 'another long password' }).expect(409)
-    expect(response.body.error).toMatch(/already exists/)
-  })
-})
-
-describe('refresh token rotation', () => {
-  it('survives two tabs refreshing with the same cookie', async () => {
-    const { refresh } = await signUp()
-    const [first, second] = await Promise.all([
-      request(app).post('/api/auth/refresh').set('Origin', origin).set('Cookie', refresh),
-      request(app).post('/api/auth/refresh').set('Origin', origin).set('Cookie', refresh),
-    ])
-    expect([first.status, second.status]).toEqual([200, 200])
-    const session = await Session.findOne({})
-    expect(session?.revokedAt).toBeNull()
-  })
-
-  it('rotates to a different token each time', async () => {
-    const { refresh } = await signUp()
-    const response = await request(app).post('/api/auth/refresh').set('Origin', origin).set('Cookie', refresh).expect(200)
-    expect(cookieFrom(response, 'deepnova_refresh')).not.toBe(refresh)
-  })
-
-  it('revokes the session when an old token is replayed after the grace window', async () => {
-    const { refresh } = await signUp()
-    await request(app).post('/api/auth/refresh').set('Origin', origin).set('Cookie', refresh).expect(200)
-    await Session.updateOne({}, { $set: { rotatedAt: new Date(Date.now() - 60_000) } })
-    await request(app).post('/api/auth/refresh').set('Origin', origin).set('Cookie', refresh).expect(401)
-    const session = await Session.findOne({})
-    expect(session?.revokedAt).not.toBeNull()
-  })
-})
-
-describe('Google sign-in', () => {
-  it('creates an account, starts a session, and returns to the requested page', async () => {
-    const response = await googleCallback()
-    expect(response.headers.location).toBe('http://localhost:5173/lesson/transformers')
-    const refresh = cookieFrom(response, 'deepnova_refresh')!
-    const refreshed = await request(app).post('/api/auth/refresh').set('Origin', origin).set('Cookie', refresh).expect(200)
-    const me = await request(app).get('/api/auth/me').set('Authorization', `Bearer ${refreshed.body.data.accessToken}`).expect(200)
-    expect(me.body.data.user).toMatchObject({ email: 'learner@example.com', name: 'Google Learner', emailVerified: true, hasPassword: false })
-  })
-
-  it('reuses the same account on the next sign-in', async () => {
-    await googleCallback()
-    await googleCallback()
+  it('creates exactly one record when the first requests arrive together', async () => {
+    const { auth } = clerkUser('parallel@example.com')
+    await Promise.all([1, 2, 3, 4].map(() => request(app).get('/api/progress').set(auth).expect(200)))
     expect(await User.countDocuments({})).toBe(1)
   })
 
-  it('links to an existing verified password account and keeps its password', async () => {
-    const { user } = await signUp('learner@example.com')
-    const response = await googleCallback()
-    expect(response.headers.location).toBe('http://localhost:5173/lesson/transformers')
-    const linked = await User.findById(user.id).select('+passwordHash +googleId')
-    expect(linked?.googleId).toBe('google-sub-1')
-    expect(linked?.passwordHash).toBeTruthy()
-    await request(app).post('/api/auth/login').send({ email: 'learner@example.com', password: 'correct horse battery' }).expect(200)
-  })
-
-  it('strips the password from an unverified account, so a squatter loses access', async () => {
-    const { user } = await signUp('learner@example.com')
-    await User.updateOne({ _id: user.id }, { $set: { emailVerified: false } })
-    await googleCallback()
-    const linked = await User.findById(user.id).select('+passwordHash')
-    expect(linked?.passwordHash).toBeUndefined()
-    expect(linked?.emailVerified).toBe(true)
-    await request(app).post('/api/auth/login').send({ email: 'learner@example.com', password: 'correct horse battery' }).expect(401)
-    expect(await Session.countDocuments({ userId: user.id, revokedAt: null })).toBe(1)
-  })
-
-  it('refuses an email already linked to a different Google account', async () => {
-    await googleCallback()
-    profile.sub = 'google-sub-2'
-    const response = await googleCallback()
-    expect(response.headers.location).toBe('http://localhost:5173/login?error=google_conflict')
+  it('links an account from before Clerk by verified email, keeping its progress', async () => {
+    const legacy = await User.create({ name: 'Old Account', email: 'returning@example.com' })
+    await request(app).get('/api/progress').expect(401)
+    const { id, auth } = clerkUser('Returning@Example.com')
+    await request(app).put('/api/notes/perceptrons').set(auth).send({ content: 'kept' }).expect(200)
+    const linked = await User.findById(legacy._id)
+    expect(linked?.clerkId).toBe(id)
+    expect(linked?.name).toBe('Old Account')
     expect(await User.countDocuments({})).toBe(1)
   })
 
-  it.each([
-    ['a forged state', async () => request(app).get('/api/auth/google/callback').query({ state: 'forged', code: 'good' }).set('Cookie', 'deepnova_google_state=real.Lw').expect(302), 'google_state'],
-    ['a failed token exchange', async () => googleCallback('bad'), 'google_failed'],
-  ])('redirects with a readable error for %s', async (_name, run, code) => {
-    const response = await run()
-    expect(response.headers.location).toBe(`http://localhost:5173/login?error=${code}`)
-    expect(cookieFrom(response, 'deepnova_refresh')).toBeUndefined()
+  it('never lets an unverified Clerk email claim an existing account', async () => {
+    const legacy = await User.create({ name: 'Owner', email: 'owner@example.com' })
+    const { auth } = clerkUser('owner@example.com', { verified: false })
+    await request(app).put('/api/notes/perceptrons').set(auth).send({ content: 'squatter' }).expect(200)
+    expect((await User.findById(legacy._id))?.clerkId).toBeUndefined()
+    expect(await User.countDocuments({})).toBe(2)
   })
 
-  it('rejects an unverified Google email', async () => {
-    profile.email_verified = false
-    const response = await googleCallback()
-    expect(response.headers.location).toBe('http://localhost:5173/login?error=google_unverified')
-  })
-
-  it('never redirects to another site', async () => {
-    const start = await request(app).get('/api/auth/google').query({ returnTo: '//evil.example' }).expect(302)
-    const stored = decodeURIComponent(cookieFrom(start, 'deepnova_google_state')!.split('=')[1])
-    expect(Buffer.from(stored.split('.')[1], 'base64url').toString()).toBe('/')
+  it('rejects requests without a valid Clerk session', async () => {
+    await request(app).get('/api/progress').expect(401)
+    await request(app).get('/api/progress').set('Authorization', 'Bearer forged-token').expect(401)
   })
 })
 
 describe('learning data', () => {
   it('imports guest progress without overwriting account data', async () => {
-    const { accessToken } = await signUp()
-    const auth = { Authorization: `Bearer ${accessToken}` }
+    const { auth } = clerkUser()
     await request(app).put('/api/notes/linear-regression').set(auth).send({ content: 'account note' }).expect(200)
     await request(app).post('/api/bookmarks').set(auth).send({ lessonSlug: 'perceptrons' }).expect(201)
     await request(app).put('/api/progress/transformers').set(auth).send({ isCompleted: true }).expect(200)
@@ -214,8 +131,7 @@ describe('learning data', () => {
   })
 
   it('returns the dashboard shape the client reads', async () => {
-    const { accessToken } = await signUp()
-    const auth = { Authorization: `Bearer ${accessToken}` }
+    const { auth } = clerkUser()
     await request(app).post('/api/progress/neural-networks/accessed').set(auth).send({ day: '2026-11-04' }).expect(200)
     const dashboard = await request(app).get('/api/progress/dashboard').set(auth).expect(200)
     expect(dashboard.body.data.continueLearning.slug).toBe('neural-networks')
@@ -224,8 +140,7 @@ describe('learning data', () => {
   })
 
   it('scores a correct quiz answer as one out of one, and finds the best attempt', async () => {
-    const { accessToken } = await signUp()
-    const auth = { Authorization: `Bearer ${accessToken}` }
+    const { auth } = clerkUser()
     const { findPublishedLesson } = await import('../src/catalog.js')
     const answer = findPublishedLesson('transformers')!.quiz.answer
     const attempt = await request(app).post('/api/quizzes/attempts').set(auth).send({ lessonSlug: 'transformers', selectedIndex: answer }).expect(201)
@@ -235,15 +150,10 @@ describe('learning data', () => {
   })
 
   it('keeps users’ data apart', async () => {
-    const first = await signUp('first@example.com')
-    const second = await signUp('second@example.com')
-    await request(app).put('/api/notes/perceptrons').set('Authorization', `Bearer ${first.accessToken}`).send({ content: 'private' }).expect(200)
-    const other = await request(app).get('/api/notes/perceptrons').set('Authorization', `Bearer ${second.accessToken}`).expect(200)
+    const first = clerkUser('first@example.com')
+    const second = clerkUser('second@example.com')
+    await request(app).put('/api/notes/perceptrons').set(first.auth).send({ content: 'private' }).expect(200)
+    const other = await request(app).get('/api/notes/perceptrons').set(second.auth).expect(200)
     expect(other.body.data.note).toBeNull()
-  })
-
-  it('rejects tokens signed with another secret', async () => {
-    const forged = jwt.sign({ type: 'access', sid: '507f1f77bcf86cd799439011' }, 'some-other-secret', { subject: '507f1f77bcf86cd799439011' })
-    await request(app).get('/api/progress').set('Authorization', `Bearer ${forged}`).expect(401)
   })
 })

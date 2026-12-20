@@ -1,39 +1,25 @@
 // server/src/app.ts
 import express from "express";
-import cookieParser from "cookie-parser";
 import cors from "cors";
 import helmet from "helmet";
-import rateLimit2 from "express-rate-limit";
+import { clerkMiddleware } from "@clerk/express";
+import rateLimit from "express-rate-limit";
 
 // server/src/config/env.ts
 import dotenv from "dotenv";
 import { z } from "zod";
-dotenv.config({ path: [".env", "server/.env"] });
-var defaultAccessSecret = "deepnova_default_jwt_access_secret_32_bytes_long_min";
-var defaultRefreshSecret = "deepnova_default_jwt_refresh_secret_32_bytes_long_min";
+dotenv.config({ path: [".env.local", ".env", "server/.env"], quiet: true });
 var vercelHost = process.env.VERCEL_ENV === "production" && process.env.VERCEL_PROJECT_PRODUCTION_URL ? process.env.VERCEL_PROJECT_PRODUCTION_URL : process.env.VERCEL_URL;
 var defaultOrigin = (vercelHost ? `https://${vercelHost}` : void 0) || (process.env.NODE_ENV === "production" ? "https://ml-tuitor.vercel.app" : "http://localhost:5173");
-var defaultCookieSecure = process.env.COOKIE_SECURE ? process.env.COOKIE_SECURE === "true" : process.env.NODE_ENV === "production";
+var optional = z.string().optional().or(z.literal(""));
 var schema = z.object({
   PORT: z.coerce.number().int().min(1).max(65535).default(5001),
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
   MONGODB_URI: z.string().min(1).optional().or(z.literal("")),
   CLIENT_ORIGIN: z.preprocess((value) => value || void 0, z.string().url().default(defaultOrigin)).transform((value) => value.replace(/\/+$/, "")),
-  JWT_ACCESS_SECRET: z.string().min(32).default(() => {
-    return process.env.JWT_ACCESS_SECRET || defaultAccessSecret;
-  }),
-  JWT_REFRESH_SECRET: z.string().min(32).default(() => {
-    return process.env.JWT_REFRESH_SECRET || defaultRefreshSecret;
-  }),
-  COOKIE_SECURE: z.enum(["true", "false"]).default(defaultCookieSecure ? "true" : "false").transform((value) => value === "true"),
-  EMAIL_FROM: z.string().email().optional().or(z.literal("")),
-  SMTP_HOST: z.string().optional().or(z.literal("")),
-  SMTP_PORT: z.coerce.number().int().min(1).max(65535).default(587),
-  SMTP_USER: z.string().optional().or(z.literal("")),
-  SMTP_PASSWORD: z.string().optional().or(z.literal("")),
-  GOOGLE_CLIENT_ID: z.string().optional().or(z.literal("")),
-  GOOGLE_CLIENT_SECRET: z.string().optional().or(z.literal("")),
-  GOOGLE_CALLBACK_URL: z.string().url().optional().or(z.literal(""))
+  CLERK_SECRET_KEY: optional,
+  // The publishable key is public. The frontend reads it as VITE_CLERK_PUBLISHABLE_KEY, so accept that name too.
+  CLERK_PUBLISHABLE_KEY: z.preprocess((value) => value || process.env.VITE_CLERK_PUBLISHABLE_KEY || "", optional)
 });
 var parsed = schema.safeParse(process.env);
 if (!parsed.success) {
@@ -41,21 +27,13 @@ if (!parsed.success) {
   throw new Error(`Invalid backend environment configuration:
 ${issues}`);
 }
-if (parsed.data.NODE_ENV === "production" && (parsed.data.JWT_ACCESS_SECRET === defaultAccessSecret || parsed.data.JWT_REFRESH_SECRET === defaultRefreshSecret)) {
-  throw new Error("JWT_ACCESS_SECRET and JWT_REFRESH_SECRET must be set to unique values in production");
-}
-if (parsed.data.NODE_ENV === "production" && !parsed.data.COOKIE_SECURE) {
-  console.warn("\u26A0\uFE0F COOKIE_SECURE is false in production environment");
-}
-var googleCallbackUrl = parsed.data.GOOGLE_CALLBACK_URL || `${parsed.data.CLIENT_ORIGIN}/api/auth/google/callback`;
-if (parsed.data.NODE_ENV === "production" && parsed.data.GOOGLE_CLIENT_ID && /localhost|127\.0\.0\.1/.test(googleCallbackUrl)) {
-  console.warn("GOOGLE_CALLBACK_URL points at localhost in production; Google sign-in will fail for deployed users");
+var clerkConfigured = Boolean(parsed.data.CLERK_SECRET_KEY && parsed.data.CLERK_PUBLISHABLE_KEY);
+if (!clerkConfigured && parsed.data.NODE_ENV !== "test") {
+  console.warn("Clerk is not configured: set CLERK_SECRET_KEY and CLERK_PUBLISHABLE_KEY. Signed-in features will return 503.");
 }
 var env = {
   ...parsed.data,
-  GOOGLE_CALLBACK_URL: googleCallbackUrl,
-  emailConfigured: Boolean(parsed.data.SMTP_HOST && parsed.data.SMTP_USER && parsed.data.SMTP_PASSWORD && parsed.data.EMAIL_FROM),
-  googleConfigured: Boolean(parsed.data.GOOGLE_CLIENT_ID && parsed.data.GOOGLE_CLIENT_SECRET)
+  clerkConfigured
 };
 
 // server/src/database.ts
@@ -135,656 +113,83 @@ function isTrustedOrigin(origin) {
   if (trustedOrigins.has(origin)) return true;
   return env.NODE_ENV !== "production" && /^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(origin);
 }
-function isSameOrigin(request, origin) {
-  try {
-    return new URL(origin).host === request.get("host");
-  } catch {
-    return false;
-  }
+function trustedOriginList() {
+  return [...trustedOrigins];
 }
-var requireClientOrigin = (request, _response, next) => {
-  const origin = request.get("origin");
-  if (!origin || !(isTrustedOrigin(origin) || isSameOrigin(request, origin))) {
-    next(new HttpError(403, "Request origin is not allowed"));
-    return;
-  }
-  next();
-};
 
 // server/src/routes/auth.ts
 import { Router } from "express";
-import rateLimit from "express-rate-limit";
-import bcrypt from "bcryptjs";
-import jwt3 from "jsonwebtoken";
-import { OAuth2Client } from "google-auth-library";
-
-// server/src/models/Session.ts
-import { Schema, model } from "mongoose";
-var sessionSchema = new Schema({
-  userId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
-  refreshTokenHash: { type: String, required: true, select: false },
-  previousRefreshTokenHash: { type: String, select: false, default: void 0 },
-  expiresAt: { type: Date, required: true },
-  revokedAt: { type: Date, default: null },
-  rotatedAt: { type: Date, default: null }
-}, { timestamps: true });
-sessionSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
-var Session = model("Session", sessionSchema);
 
 // server/src/models/User.ts
-import { Schema as Schema2, model as model2 } from "mongoose";
-var userSchema = new Schema2({
+import { Schema, model } from "mongoose";
+var userSchema = new Schema({
+  clerkId: { type: String, default: void 0 },
   name: { type: String, required: true, trim: true, minlength: 1, maxlength: 100 },
   email: { type: String, required: true, trim: true, lowercase: true, maxlength: 254 },
-  passwordHash: { type: String, required: false, select: false, default: void 0 },
-  googleId: { type: String, unique: true, sparse: true, select: false, default: void 0 },
-  authProvider: { type: String, enum: ["password", "google"], default: "password" },
   avatarUrl: { type: String, default: null, maxlength: 2048 },
-  emailVerified: { type: Boolean, default: false },
-  verificationTokenHash: { type: String, select: false, default: void 0 },
-  verificationExpiresAt: { type: Date, select: false, default: void 0 },
-  resetTokenHash: { type: String, select: false, default: void 0 },
-  resetExpiresAt: { type: Date, select: false, default: void 0 },
-  passwordChangedAt: { type: Date, default: null },
   activityDays: { type: [String], select: false, default: void 0 }
 }, { timestamps: true });
 userSchema.index({ email: 1 }, { unique: true });
-var User = model2("User", userSchema);
+userSchema.index({ clerkId: 1 }, { unique: true, sparse: true });
+var User = model("User", userSchema);
 
 // server/src/middleware/authenticate.ts
-import jwt from "jsonwebtoken";
+import { clerkClient, getAuth } from "@clerk/express";
+var isDuplicateKey = (error) => typeof error === "object" && error !== null && "code" in error && error.code === 11e3;
+async function loadClerkProfile(clerkId) {
+  const clerkUser = await clerkClient.users.getUser(clerkId);
+  const primary = clerkUser.emailAddresses.find((address) => address.id === clerkUser.primaryEmailAddressId);
+  const verified = primary?.verification?.status === "verified" ? primary : clerkUser.emailAddresses.find((address) => address.verification?.status === "verified");
+  const name = [clerkUser.firstName, clerkUser.lastName].filter(Boolean).join(" ").trim() || clerkUser.username || verified?.emailAddress.split("@")[0] || "Learner";
+  return {
+    // Only a verified address may claim an existing account. Without one, the learner gets a fresh record.
+    email: verified?.emailAddress.toLowerCase() ?? `${clerkId.toLowerCase()}@no-email.invalid`,
+    name: name.slice(0, 100),
+    avatarUrl: clerkUser.hasImage ? clerkUser.imageUrl : null
+  };
+}
+async function resolveLearner(clerkId) {
+  const linked = await User.findOne({ clerkId }).select("_id").lean();
+  if (linked) return linked._id.toString();
+  const profile = await loadClerkProfile(clerkId);
+  try {
+    const user = await User.findOneAndUpdate(
+      { email: profile.email },
+      { $set: { clerkId }, $setOnInsert: { email: profile.email, name: profile.name, avatarUrl: profile.avatarUrl } },
+      { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true }
+    ).select("_id").lean();
+    return user._id.toString();
+  } catch (error) {
+    if (!isDuplicateKey(error)) throw error;
+    const existing = await User.findOne({ clerkId }).select("_id").lean();
+    if (!existing) throw error;
+    return existing._id.toString();
+  }
+}
 var authenticate = async (request, _response, next) => {
-  const [scheme, token] = (request.get("authorization") ?? "").split(" ");
-  if (scheme !== "Bearer" || !token) {
-    next(new HttpError(401, "Authentication required"));
+  if (!env.clerkConfigured) {
+    next(new HttpError(503, "Accounts are not configured on this server yet. Your guest progress stays on this device."));
+    return;
+  }
+  const { userId: clerkId } = getAuth(request);
+  if (!clerkId) {
+    next(new HttpError(401, "Sign in to sync your learning"));
     return;
   }
   try {
-    const payload = jwt.verify(token, env.JWT_ACCESS_SECRET);
-    if (payload.type !== "access" || typeof payload.sub !== "string" || typeof payload.sid !== "string") throw new Error("Invalid access token");
-    const session = await Session.exists({ _id: payload.sid, userId: payload.sub, revokedAt: null, expiresAt: { $gt: /* @__PURE__ */ new Date() } });
-    if (!session) throw new Error("Session revoked");
-    request.auth = { userId: payload.sub, sessionId: payload.sid };
+    request.auth = { userId: await resolveLearner(clerkId), clerkId };
     next();
-  } catch {
-    next(new HttpError(401, "Session expired; sign in again"));
+  } catch (error) {
+    next(error);
   }
 };
 
-// server/src/middleware/validate.ts
-function validateBody(schema2) {
-  return (request, _response, next) => {
-    const result = schema2.safeParse(request.body);
-    if (!result.success) {
-      next(result.error);
-      return;
-    }
-    request.body = result.data;
-    next();
-  };
-}
-
-// server/src/validators/schemas.ts
-import { z as z2 } from "zod";
-var password = z2.string().min(12).max(128).refine((value) => Buffer.byteLength(value, "utf8") <= 72, "Password must be at most 72 UTF-8 bytes");
-var email = z2.string().trim().email().max(254).transform((value) => value.toLowerCase());
-var lessonSlug = z2.string().trim().min(1).max(120).regex(/^[a-z0-9-]+$/);
-var activityDay = z2.string().regex(/^\d{4}-\d{2}-\d{2}$/);
-var signupSchema = z2.object({
-  name: z2.string().trim().min(1).max(100),
-  email,
-  password,
-  confirmPassword: z2.string()
-}).refine((value) => value.password === value.confirmPassword, { path: ["confirmPassword"], message: "Passwords do not match" });
-var loginSchema = z2.object({ email, password: z2.string().min(1).max(128) });
-var forgotPasswordSchema = z2.object({ email });
-var resendVerificationSchema = z2.object({ email });
-var resetPasswordSchema = z2.object({ token: z2.string().min(32).max(256), password, confirmPassword: z2.string() }).refine((value) => value.password === value.confirmPassword, { path: ["confirmPassword"], message: "Passwords do not match" });
-var verifyEmailSchema = z2.object({ token: z2.string().min(32).max(256) });
-var changePasswordSchema = z2.object({ currentPassword: z2.string().min(1).max(128), password, confirmPassword: z2.string() }).refine((value) => value.password === value.confirmPassword, { path: ["confirmPassword"], message: "Passwords do not match" });
-var progressSchema = z2.object({
-  isCompleted: z2.boolean().optional(),
-  lastSection: z2.string().trim().max(160).nullable().optional(),
-  day: activityDay.optional()
-});
-var noteSchema = z2.object({ content: z2.string().max(2e4) });
-var quizAttemptSchema = z2.object({ lessonSlug, selectedIndex: z2.number().int().nonnegative() });
-var accessedSchema = z2.object({ day: activityDay.optional() });
-var importProgressSchema = z2.object({
-  completed: z2.array(lessonSlug).max(500).default([]),
-  bookmarks: z2.array(lessonSlug).max(500).default([]),
-  notes: z2.record(lessonSlug, z2.string().max(2e4)).default({}),
-  activity: z2.array(activityDay).max(3660).default([]),
-  lastLesson: lessonSlug.optional()
-});
-var listQuerySchema = z2.object({ page: z2.coerce.number().int().min(1).default(1), limit: z2.coerce.number().int().min(1).max(100).default(20) });
-function parseSlug(value) {
-  return lessonSlug.parse(value);
-}
-
-// server/src/utils/tokens.ts
-import { createHash, randomBytes, randomUUID } from "node:crypto";
-import jwt2 from "jsonwebtoken";
-var hashToken = (token) => createHash("sha256").update(token).digest("hex");
-var createOpaqueToken = () => randomBytes(32).toString("base64url");
-function createAccessToken(userId, sessionId) {
-  return jwt2.sign({ type: "access", sid: sessionId }, env.JWT_ACCESS_SECRET, { subject: userId, expiresIn: "10m" });
-}
-function createRefreshToken(userId, sessionId) {
-  return jwt2.sign({ type: "refresh", sid: sessionId }, env.JWT_REFRESH_SECRET, { subject: userId, expiresIn: "30d", jwtid: randomUUID() });
-}
-
-// server/src/utils/email.ts
-import nodemailer from "nodemailer";
-var transporter = env.emailConfigured ? nodemailer.createTransport({
-  host: env.SMTP_HOST,
-  port: env.SMTP_PORT,
-  secure: env.SMTP_PORT === 465,
-  requireTLS: env.SMTP_PORT !== 465,
-  connectionTimeout: 8e3,
-  greetingTimeout: 8e3,
-  socketTimeout: 8e3,
-  auth: { user: env.SMTP_USER, pass: env.SMTP_PASSWORD }
-}) : null;
-async function sendAccountEmail(to, subject, text, html) {
-  if (!transporter || !env.EMAIL_FROM) throw new Error("Email delivery is not configured");
-  await transporter.sendMail({
-    from: `"DeepNova Studio" <${env.EMAIL_FROM}>`,
-    to,
-    subject,
-    text,
-    ...html ? { html } : {}
-  });
-}
-function escapeHtml(value) {
-  return value.replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
-}
-function baseEmailTemplate({
-  headline,
-  subhead,
-  contentHtml,
-  buttonText,
-  buttonUrl
-}) {
-  const homeUrl = env.CLIENT_ORIGIN;
-  return `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>${headline.replace(/<[^>]*>/g, "")}</title>
-</head>
-<body style="margin: 0; padding: 0; background-color: #f6f6f1; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #192a25;">
-  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color: #f6f6f1; padding: 40px 16px;">
-    <tr>
-      <td align="center">
-        <table role="presentation" width="100%" style="max-width: 560px; background-color: #fffefa; border: 1px solid #dfe3dc; border-radius: 12px; overflow: hidden; box-shadow: 0 4px 20px rgba(25, 42, 37, 0.05);">
-          <!-- Header -->
-          <tr>
-            <td style="padding: 32px 36px 24px; border-bottom: 1px solid #dfe3dc; background-color: #fcfcf9;">
-              <table role="presentation" width="100%">
-                <tr>
-                  <td>
-                    <span style="display: inline-block; width: 28px; height: 28px; background-color: #1c6149; border-radius: 7px; color: #ffffff; text-align: center; line-height: 28px; font-weight: bold; font-size: 15px;">D</span>
-                    <span style="font-size: 18px; font-weight: 700; color: #192a25; margin-left: 8px; letter-spacing: -0.2px;">deep<span style="color: #1c6149;">nova</span></span>
-                  </td>
-                  <td align="right">
-                    <span style="font-size: 10px; font-family: monospace; color: #97a099; letter-spacing: 1px;">FIELD NOTES 01</span>
-                  </td>
-                </tr>
-              </table>
-            </td>
-          </tr>
-
-          <!-- Main Content -->
-          <tr>
-            <td style="padding: 36px 36px 28px;">
-              <h1 style="font-size: 24px; font-weight: 600; color: #192a25; margin: 0 0 10px; line-height: 1.3;">${headline}</h1>
-              ${subhead ? `<p style="font-size: 14px; color: #68736c; margin: 0 0 24px; line-height: 1.6;">${subhead}</p>` : ""}
-              
-              <div style="font-size: 14px; color: #192a25; line-height: 1.7; margin-bottom: 28px;">
-                ${contentHtml}
-              </div>
-
-              ${buttonText && buttonUrl ? `
-              <div style="text-align: center; margin: 32px 0 28px;">
-                <a href="${buttonUrl}" style="display: inline-block; background-color: #1c6149; color: #ffffff; text-decoration: none; font-size: 14px; font-weight: 600; padding: 13px 28px; border-radius: 6px; box-shadow: 0 2px 8px rgba(28, 97, 73, 0.25);">
-                  ${buttonText} &rarr;
-                </a>
-              </div>
-              ` : ""}
-
-              <!-- Home Page Navigation Box -->
-              <div style="background-color: #f6f6f1; border: 1px solid #dfe3dc; border-radius: 8px; padding: 18px 20px; margin-top: 32px;">
-                <p style="margin: 0 0 8px; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.5px; color: #1c6149;">DeepNova Links</p>
-                <p style="margin: 0; font-size: 13px; color: #68736c; line-height: 1.6;">
-                  Visit your home page anytime:<br>
-                  <a href="${homeUrl}" style="color: #1c6149; font-weight: 600; word-break: break-all;">${homeUrl}</a>
-                </p>
-                <div style="margin-top: 10px; font-size: 12px; color: #97a099;">
-                  <a href="${homeUrl}/curriculum" style="color: #68736c; text-decoration: none; margin-right: 14px;">Curriculum &rarr;</a>
-                  <a href="${homeUrl}/playground" style="color: #68736c; text-decoration: none;">Interactive Labs &rarr;</a>
-                </div>
-              </div>
-            </td>
-          </tr>
-
-          <!-- Footer -->
-          <tr>
-            <td style="padding: 24px 36px 32px; border-top: 1px solid #dfe3dc; background-color: #fcfcf9; text-align: center;">
-              <p style="font-size: 11px; color: #97a099; margin: 0 0 6px; font-family: monospace;">
-                DEEPNOVA STUDIO &middot; LEARN BY UNDERSTANDING
-              </p>
-              <p style="font-size: 11px; color: #97a099; margin: 0;">
-                Made for the long way in. You received this email because an account was registered with this address.
-              </p>
-            </td>
-          </tr>
-        </table>
-      </td>
-    </tr>
-  </table>
-</body>
-</html>`;
-}
-async function sendWelcomeVerificationEmail(to, name, token) {
-  const verifyUrl = `${env.CLIENT_ORIGIN}/verify-email?token=${encodeURIComponent(token)}`;
-  const homeUrl = env.CLIENT_ORIGIN;
-  const subject = `Welcome to DeepNova \u2014 Confirm your account`;
-  const text = `Welcome to DeepNova, ${name}!
-
-Thank you for creating your account. Please confirm your email address by opening this verification link (valid for 24 hours):
-${verifyUrl}
-
-You can explore DeepNova anytime from our home page:
-${homeUrl}
-
-Curriculum: ${homeUrl}/curriculum
-Playground: ${homeUrl}/playground
-
-\u2014
-DeepNova Studio
-Built for curious minds.`;
-  const html = baseEmailTemplate({
-    headline: `Welcome to DeepNova, ${escapeHtml(name)}!`,
-    subhead: "Your account has been created. Please confirm your email to activate your learning workspace.",
-    contentHtml: `
-      <p style="margin: 0 0 14px;">
-        We're thrilled to have you here. DeepNova is built to help you understand machine learning from first principles\u2014no black boxes, just clear mathematical derivations and real-time visual labs.
-      </p>
-      <p style="margin: 0;">
-        Click the button below to confirm your email and activate your account. This link will remain valid for 24 hours.
-      </p>
-    `,
-    buttonText: "Confirm Email & Enter Studio",
-    buttonUrl: verifyUrl
-  });
-  await sendAccountEmail(to, subject, text, html);
-}
-async function sendWelcomeEmail(to, name) {
-  const homeUrl = env.CLIENT_ORIGIN;
-  const subject = `Welcome to DeepNova \u2014 You're all set!`;
-  const text = `Welcome to DeepNova, ${name}!
-
-Your account has been confirmed and is ready to use.
-
-Start exploring machine learning from first principles on our home page:
-${homeUrl}
-
-Quick links:
-\u2022 Home Page: ${homeUrl}
-\u2022 Studio Overview: ${homeUrl}/overview
-\u2022 Curriculum: ${homeUrl}/curriculum
-\u2022 Interactive Playground: ${homeUrl}/playground
-
-\u2014
-DeepNova Studio
-Built for curious minds.`;
-  const html = baseEmailTemplate({
-    headline: `Welcome aboard, ${escapeHtml(name)}!`,
-    subhead: "Your account is confirmed and your personal learning workspace is active.",
-    contentHtml: `
-      <p style="margin: 0 0 14px;">
-        Your DeepNova account is all set. You now have access to every lesson and interactive lab, with bookmarks, notes, and quiz progress synced to your account.
-      </p>
-      <p style="margin: 0;">
-        Ready to dive in? Launch the studio from our home page or explore our interactive playgrounds.
-      </p>
-    `,
-    buttonText: "Open DeepNova Home Page",
-    buttonUrl: homeUrl
-  });
-  await sendAccountEmail(to, subject, text, html);
-}
-async function sendPasswordResetEmail(to, token) {
-  const resetUrl = `${env.CLIENT_ORIGIN}/reset-password?token=${encodeURIComponent(token)}`;
-  const subject = "Reset your DeepNova password";
-  const text = `We received a request to reset your DeepNova password.
-
-Open this link within 30 minutes to choose a new password:
-${resetUrl}
-
-If you did not request this, you can safely ignore this email.
-
-\u2014
-DeepNova Studio`;
-  const html = baseEmailTemplate({
-    headline: "Reset your password.",
-    subhead: "We received a request to update your DeepNova account password.",
-    contentHtml: `
-      <p style="margin: 0 0 14px;">
-        Use the button below to choose a new password. This link is single-use and expires in 30 minutes.
-      </p>
-      <p style="margin: 0;">
-        If you did not request a password reset, you can safely ignore this email.
-      </p>
-    `,
-    buttonText: "Choose New Password",
-    buttonUrl: resetUrl
-  });
-  await sendAccountEmail(to, subject, text, html);
-}
-
 // server/src/routes/auth.ts
 var authRouter = Router();
-var refreshCookieName = "deepnova_refresh";
-var thirtyDaysMs = 30 * 24 * 60 * 60 * 1e3;
-var rotationGraceMs = 30 * 1e3;
-var limiterDefaults = { standardHeaders: "draft-8", legacyHeaders: false, message: { error: "Too many attempts. Please wait a while and try again." }, skip: () => env.NODE_ENV === "test" };
-var loginLimiter = rateLimit({ ...limiterDefaults, windowMs: 15 * 60 * 1e3, limit: 10, skipSuccessfulRequests: true });
-var signupLimiter = rateLimit({ ...limiterDefaults, windowMs: 60 * 60 * 1e3, limit: 10 });
-var resetLimiter = rateLimit({ ...limiterDefaults, windowMs: 60 * 60 * 1e3, limit: 5 });
-var googleStateCookieName = "deepnova_google_state";
-var googleClient = env.googleConfigured ? new OAuth2Client(env.GOOGLE_CLIENT_ID, env.GOOGLE_CLIENT_SECRET, env.GOOGLE_CALLBACK_URL) : null;
-function cookieOptions() {
-  return { httpOnly: true, secure: env.COOKIE_SECURE, sameSite: "strict", path: "/api/auth" };
-}
-function safeUser(user) {
-  return { id: user._id.toString(), name: user.name, email: user.email, avatarUrl: user.avatarUrl ?? null, emailVerified: user.emailVerified, hasPassword: Boolean(user.passwordHash), createdAt: user.createdAt };
-}
-async function issueSession(userId, response) {
-  const session = await Session.create({ userId, refreshTokenHash: "pending", expiresAt: new Date(Date.now() + thirtyDaysMs) });
-  const refreshToken = createRefreshToken(userId, session.id);
-  session.refreshTokenHash = hashToken(refreshToken);
-  await session.save();
-  response.cookie(refreshCookieName, refreshToken, { ...cookieOptions(), maxAge: thirtyDaysMs });
-  return createAccessToken(userId, session.id);
-}
-function clearRefreshCookie(response) {
-  response.clearCookie(refreshCookieName, cookieOptions());
-}
-function safeReturnTo(value) {
-  return typeof value === "string" && value.startsWith("/") && !value.startsWith("//") ? value : "/";
-}
-function verifyRefreshToken(token) {
-  const payload = jwt3.verify(token, env.JWT_REFRESH_SECRET);
-  if (typeof payload === "string" || payload.type !== "refresh" || typeof payload.sub !== "string" || typeof payload.sid !== "string") {
-    throw new HttpError(401, "Session expired; sign in again");
-  }
-  return payload;
-}
-authRouter.post("/signup", signupLimiter, validateBody(signupSchema), async (request, response) => {
-  const { name, email: email2, password: password2 } = request.body;
-  if (await User.exists({ email: email2 })) throw new HttpError(409, "An account with this email already exists. Sign in instead.");
-  const verificationToken = env.emailConfigured ? createOpaqueToken() : void 0;
-  const user = await User.create({
-    name,
-    email: email2,
-    passwordHash: await bcrypt.hash(password2, 12),
-    emailVerified: !env.emailConfigured,
-    ...verificationToken ? { verificationTokenHash: hashToken(verificationToken), verificationExpiresAt: new Date(Date.now() + 24 * 60 * 60 * 1e3) } : {}
-  });
-  if (verificationToken) {
-    try {
-      await sendWelcomeVerificationEmail(email2, name, verificationToken);
-    } catch {
-      await User.deleteOne({ _id: user._id });
-      throw new HttpError(503, "Email verification is temporarily unavailable. Please try again later.");
-    }
-    response.status(201).json({ data: { user: safeUser(user), requiresEmailVerification: true } });
-    return;
-  }
-  const accessToken = await issueSession(user.id, response);
-  response.status(201).json({ data: { user: safeUser(user), accessToken, requiresEmailVerification: false } });
-});
-authRouter.post("/verify-email", validateBody(verifyEmailSchema), async (request, response) => {
-  const { token } = request.body;
-  const user = await User.findOneAndUpdate(
-    { verificationTokenHash: hashToken(token), verificationExpiresAt: { $gt: /* @__PURE__ */ new Date() } },
-    { $set: { emailVerified: true }, $unset: { verificationTokenHash: 1, verificationExpiresAt: 1 } },
-    { new: true }
-  );
-  if (!user) throw new HttpError(400, "Verification link is invalid or expired");
-  if (env.emailConfigured) {
-    try {
-      await sendWelcomeEmail(user.email, user.name);
-    } catch (error) {
-      console.warn("Welcome confirmation email delivery failed:", error instanceof Error ? error.message : "Unknown error");
-    }
-  }
-  response.json({ data: { user: safeUser(user) } });
-});
-authRouter.post("/login", loginLimiter, validateBody(loginSchema), async (request, response) => {
-  const { email: email2, password: password2 } = request.body;
-  const user = await User.findOne({ email: email2 }).select("+passwordHash");
-  if (!user?.passwordHash || !await bcrypt.compare(password2, user.passwordHash)) throw new HttpError(401, "Email or password is incorrect");
-  if (env.emailConfigured && !user.emailVerified) throw new HttpError(403, "Verify your email before signing in");
-  const accessToken = await issueSession(user.id, response);
-  response.json({ data: { user: safeUser(user), accessToken } });
-});
-function redirectToLoginError(response, code) {
-  response.redirect(`${env.CLIENT_ORIGIN}/login?error=${code}`);
-}
-async function resolveGoogleUser(profile) {
-  const email2 = profile.email.toLowerCase();
-  const avatarUrl = profile.picture ?? null;
-  const fields = "+passwordHash +googleId";
-  const known = await User.findOne({ googleId: profile.sub }).select(fields);
-  if (known) {
-    if (avatarUrl && known.avatarUrl !== avatarUrl) {
-      known.avatarUrl = avatarUrl;
-      await known.save();
-    }
-    return { user: known, isNewUser: false };
-  }
-  const existing = await User.findOne({ email: email2 }).select(fields);
-  if (existing) {
-    if (existing.googleId) return null;
-    if (!existing.emailVerified) {
-      existing.passwordHash = void 0;
-      await Session.updateMany({ userId: existing._id, revokedAt: null }, { $set: { revokedAt: /* @__PURE__ */ new Date() } });
-    }
-    existing.googleId = profile.sub;
-    existing.emailVerified = true;
-    existing.verificationTokenHash = void 0;
-    existing.verificationExpiresAt = void 0;
-    existing.avatarUrl = existing.avatarUrl ?? avatarUrl;
-    await existing.save();
-    return { user: existing, isNewUser: false };
-  }
-  try {
-    const user = await User.create({ name: profile.name?.trim().slice(0, 100) || email2.split("@")[0], email: email2, googleId: profile.sub, authProvider: "google", emailVerified: true, avatarUrl });
-    return { user, isNewUser: true };
-  } catch (error) {
-    if (typeof error === "object" && error !== null && "code" in error && error.code === 11e3) {
-      const winner = await User.findOne({ googleId: profile.sub }).select(fields);
-      if (winner) return { user: winner, isNewUser: false };
-    }
-    throw error;
-  }
-}
-authRouter.get("/google", (request, response) => {
-  if (!googleClient) {
-    redirectToLoginError(response, "google_unavailable");
-    return;
-  }
-  const state = createOpaqueToken();
-  const returnTo = safeReturnTo(request.query.returnTo);
-  response.cookie(googleStateCookieName, `${state}.${Buffer.from(returnTo).toString("base64url")}`, {
-    httpOnly: true,
-    secure: env.COOKIE_SECURE,
-    sameSite: "lax",
-    maxAge: 10 * 60 * 1e3,
-    path: "/api/auth/google"
-  });
-  response.redirect(googleClient.generateAuthUrl({ scope: ["openid", "email", "profile"], state, prompt: "select_account" }));
-});
-authRouter.get("/google/callback", async (request, response) => {
-  if (!googleClient) {
-    redirectToLoginError(response, "google_unavailable");
-    return;
-  }
-  const storedState = request.cookies?.[googleStateCookieName];
-  const [expectedState, encodedReturnTo] = typeof storedState === "string" ? storedState.split(".") : [];
-  const returnTo = safeReturnTo(encodedReturnTo ? Buffer.from(encodedReturnTo, "base64url").toString("utf8") : "/overview");
-  response.clearCookie(googleStateCookieName, { httpOnly: true, secure: env.COOKIE_SECURE, sameSite: "lax", path: "/api/auth/google" });
-  if (!expectedState || request.query.state !== expectedState) {
-    redirectToLoginError(response, "google_state");
-    return;
-  }
-  if (request.query.error) {
-    redirectToLoginError(response, request.query.error === "access_denied" ? "google_denied" : "google_failed");
-    return;
-  }
-  if (typeof request.query.code !== "string") {
-    redirectToLoginError(response, "google_failed");
-    return;
-  }
-  let profile;
-  try {
-    const { tokens } = await googleClient.getToken(request.query.code);
-    if (!tokens.id_token) throw new Error("Google returned no ID token");
-    const ticket = await googleClient.verifyIdToken({ idToken: tokens.id_token, audience: env.GOOGLE_CLIENT_ID });
-    profile = ticket.getPayload();
-  } catch (error) {
-    console.error("Google token exchange failed:", error instanceof Error ? error.message : "Unknown error");
-    redirectToLoginError(response, "google_failed");
-    return;
-  }
-  if (!profile?.sub || !profile.email || profile.email_verified !== true) {
-    redirectToLoginError(response, "google_unverified");
-    return;
-  }
-  const resolved = await resolveGoogleUser({ sub: profile.sub, email: profile.email, name: profile.name, picture: profile.picture });
-  if (!resolved) {
-    redirectToLoginError(response, "google_conflict");
-    return;
-  }
-  if (resolved.isNewUser && env.emailConfigured) {
-    try {
-      await sendWelcomeEmail(resolved.user.email, resolved.user.name);
-    } catch (error) {
-      console.warn("Welcome email delivery failed for Google user:", error instanceof Error ? error.message : "Unknown error");
-    }
-  }
-  await issueSession(resolved.user.id, response);
-  response.redirect(`${env.CLIENT_ORIGIN}${returnTo}`);
-});
-authRouter.post("/refresh", requireClientOrigin, async (request, response) => {
-  const token = request.cookies?.[refreshCookieName];
-  if (typeof token !== "string") throw new HttpError(401, "Session expired; sign in again");
-  let payload;
-  try {
-    payload = verifyRefreshToken(token);
-  } catch {
-    clearRefreshCookie(response);
-    throw new HttpError(401, "Session expired; sign in again");
-  }
-  const oldHash = hashToken(token);
-  const replacement = createRefreshToken(payload.sub, payload.sid);
-  const result = await Session.updateOne(
-    { _id: payload.sid, userId: payload.sub, refreshTokenHash: oldHash, revokedAt: null, expiresAt: { $gt: /* @__PURE__ */ new Date() } },
-    { $set: { refreshTokenHash: hashToken(replacement), previousRefreshTokenHash: oldHash, rotatedAt: /* @__PURE__ */ new Date() } }
-  );
-  if (result.modifiedCount !== 1) {
-    const recentlyRotated = await Session.exists({ _id: payload.sid, userId: payload.sub, previousRefreshTokenHash: oldHash, rotatedAt: { $gte: new Date(Date.now() - rotationGraceMs) }, revokedAt: null, expiresAt: { $gt: /* @__PURE__ */ new Date() } });
-    if (recentlyRotated) {
-      response.json({ data: { accessToken: createAccessToken(payload.sub, payload.sid) } });
-      return;
-    }
-    await Session.updateOne({ _id: payload.sid, userId: payload.sub, revokedAt: null }, { $set: { revokedAt: /* @__PURE__ */ new Date() } });
-    clearRefreshCookie(response);
-    throw new HttpError(401, "Session expired; sign in again");
-  }
-  response.cookie(refreshCookieName, replacement, { ...cookieOptions(), maxAge: thirtyDaysMs });
-  response.json({ data: { accessToken: createAccessToken(payload.sub, payload.sid) } });
-});
-authRouter.post("/logout", requireClientOrigin, async (request, response) => {
-  const token = request.cookies?.[refreshCookieName];
-  if (typeof token === "string") {
-    try {
-      const payload = verifyRefreshToken(token);
-      await Session.updateOne({ _id: payload.sid, userId: payload.sub, refreshTokenHash: hashToken(token), revokedAt: null }, { $set: { revokedAt: /* @__PURE__ */ new Date() } });
-    } catch {
-    }
-  }
-  clearRefreshCookie(response);
-  response.json({ data: { loggedOut: true } });
-});
 authRouter.get("/me", authenticate, async (request, response) => {
-  const user = await User.findById(request.auth.userId).select("+passwordHash");
-  if (!user) throw new HttpError(401, "Account no longer exists");
-  response.json({ data: { user: safeUser(user) } });
-});
-authRouter.post("/resend-verification", resetLimiter, validateBody(resendVerificationSchema), async (request, response) => {
-  const { email: email2 } = request.body;
-  if (!env.emailConfigured) throw new HttpError(503, "Email delivery is not configured on the server");
-  const user = await User.findOne({ email: email2, emailVerified: false });
-  if (user) {
-    const token = createOpaqueToken();
-    await User.updateOne({ _id: user._id }, { $set: { verificationTokenHash: hashToken(token), verificationExpiresAt: new Date(Date.now() + 24 * 60 * 60 * 1e3) } });
-    try {
-      await sendWelcomeVerificationEmail(email2, user.name, token);
-    } catch (error) {
-      console.error("Verification email delivery failed", error instanceof Error ? error.message : "Unknown error");
-      throw new HttpError(503, "Email delivery is temporarily unavailable. Please try again later.");
-    }
-  }
-  response.json({ data: { message: "If that account still needs verifying, a new link is on its way." } });
-});
-authRouter.post("/forgot-password", resetLimiter, validateBody(forgotPasswordSchema), async (request, response) => {
-  const { email: email2 } = request.body;
-  if (!env.emailConfigured) throw new HttpError(503, "Password reset email is not configured on the server");
-  const user = await User.findOne({ email: email2 }).select("+resetTokenHash +resetExpiresAt");
-  if (user) {
-    const token = createOpaqueToken();
-    user.resetTokenHash = hashToken(token);
-    user.resetExpiresAt = new Date(Date.now() + 30 * 60 * 1e3);
-    await user.save();
-    try {
-      await sendPasswordResetEmail(email2, token);
-    } catch (error) {
-      user.resetTokenHash = void 0;
-      user.resetExpiresAt = void 0;
-      await user.save();
-      console.error("Password reset email delivery failed", error instanceof Error ? error.message : "Unknown error");
-      throw new HttpError(503, "Password reset email delivery is temporarily unavailable. Please try again later.");
-    }
-  }
-  response.json({ data: { message: "If an account exists for that email, password reset instructions will be sent." } });
-});
-authRouter.post("/reset-password", resetLimiter, validateBody(resetPasswordSchema), async (request, response) => {
-  const { token, password: password2 } = request.body;
-  const user = await User.findOneAndUpdate(
-    { resetTokenHash: hashToken(token), resetExpiresAt: { $gt: /* @__PURE__ */ new Date() } },
-    // Opening the emailed link proves ownership of the address, so it also verifies it.
-    { $set: { passwordHash: await bcrypt.hash(password2, 12), passwordChangedAt: /* @__PURE__ */ new Date(), emailVerified: true }, $unset: { resetTokenHash: 1, resetExpiresAt: 1, verificationTokenHash: 1, verificationExpiresAt: 1 } },
-    { new: true }
-  );
-  if (!user) throw new HttpError(400, "Reset link is invalid or expired");
-  await Session.updateMany({ userId: user._id, revokedAt: null }, { $set: { revokedAt: /* @__PURE__ */ new Date() } });
-  response.json({ data: { message: "Password reset. You can now sign in with your new password." } });
-});
-authRouter.patch("/change-password", authenticate, validateBody(changePasswordSchema), async (request, response) => {
-  const { currentPassword, password: password2 } = request.body;
-  const user = await User.findById(request.auth.userId).select("+passwordHash");
-  if (!user?.passwordHash || !await bcrypt.compare(currentPassword, user.passwordHash)) throw new HttpError(400, "Current password is incorrect");
-  user.passwordHash = await bcrypt.hash(password2, 12);
-  user.passwordChangedAt = /* @__PURE__ */ new Date();
-  await user.save();
-  await Session.updateMany({ userId: user._id, revokedAt: null }, { $set: { revokedAt: /* @__PURE__ */ new Date() } });
-  clearRefreshCookie(response);
-  response.json({ data: { message: "Password changed. Sign in again on your devices." } });
+  const user = await User.findById(request.auth.userId).lean();
+  if (!user) throw new HttpError(404, "Account not found");
+  response.json({ data: { user: { id: user._id.toString(), name: user.name, email: user.email, avatarUrl: user.avatarUrl, createdAt: user.createdAt } } });
 });
 
 // server/src/routes/progress.ts
@@ -792,28 +197,28 @@ import { Router as Router2 } from "express";
 import { Types } from "mongoose";
 
 // server/src/models/LessonNote.ts
-import { Schema as Schema3, model as model3 } from "mongoose";
-var lessonNoteSchema = new Schema3({
-  userId: { type: Schema3.Types.ObjectId, ref: "User", required: true },
+import { Schema as Schema2, model as model2 } from "mongoose";
+var lessonNoteSchema = new Schema2({
+  userId: { type: Schema2.Types.ObjectId, ref: "User", required: true },
   lessonSlug: { type: String, required: true, trim: true, maxlength: 120 },
   content: { type: String, required: true, maxlength: 2e4 }
 }, { timestamps: true });
 lessonNoteSchema.index({ userId: 1, lessonSlug: 1 }, { unique: true });
-var LessonNote = model3("LessonNote", lessonNoteSchema);
+var LessonNote = model2("LessonNote", lessonNoteSchema);
 
 // server/src/models/Bookmark.ts
-import { Schema as Schema4, model as model4 } from "mongoose";
-var bookmarkSchema = new Schema4({
-  userId: { type: Schema4.Types.ObjectId, ref: "User", required: true },
+import { Schema as Schema3, model as model3 } from "mongoose";
+var bookmarkSchema = new Schema3({
+  userId: { type: Schema3.Types.ObjectId, ref: "User", required: true },
   lessonSlug: { type: String, required: true, trim: true, maxlength: 120 }
 }, { timestamps: { createdAt: true, updatedAt: false } });
 bookmarkSchema.index({ userId: 1, lessonSlug: 1 }, { unique: true });
-var Bookmark = model4("Bookmark", bookmarkSchema);
+var Bookmark = model3("Bookmark", bookmarkSchema);
 
 // server/src/models/LessonProgress.ts
-import { Schema as Schema5, model as model5 } from "mongoose";
-var lessonProgressSchema = new Schema5({
-  userId: { type: Schema5.Types.ObjectId, ref: "User", required: true },
+import { Schema as Schema4, model as model4 } from "mongoose";
+var lessonProgressSchema = new Schema4({
+  userId: { type: Schema4.Types.ObjectId, ref: "User", required: true },
   lessonSlug: { type: String, required: true, trim: true, maxlength: 120 },
   isCompleted: { type: Boolean, default: false },
   completedAt: { type: Date, default: null },
@@ -822,22 +227,22 @@ var lessonProgressSchema = new Schema5({
 }, { timestamps: true });
 lessonProgressSchema.index({ userId: 1, lessonSlug: 1 }, { unique: true });
 lessonProgressSchema.index({ userId: 1, lastAccessedAt: -1 });
-var LessonProgress = model5("LessonProgress", lessonProgressSchema);
+var LessonProgress = model4("LessonProgress", lessonProgressSchema);
 
 // server/src/models/QuizAttempt.ts
-import { Schema as Schema6, model as model6 } from "mongoose";
-var quizAttemptSchema2 = new Schema6({
-  userId: { type: Schema6.Types.ObjectId, ref: "User", required: true },
+import { Schema as Schema5, model as model5 } from "mongoose";
+var quizAttemptSchema = new Schema5({
+  userId: { type: Schema5.Types.ObjectId, ref: "User", required: true },
   lessonSlug: { type: String, required: true, trim: true, maxlength: 120 },
   score: { type: Number, required: true, min: 0, validate: Number.isInteger },
   totalQuestions: { type: Number, required: true, min: 1, validate: Number.isInteger },
   attemptedAt: { type: Date, required: true, default: Date.now }
 }, { timestamps: true });
-quizAttemptSchema2.pre("validate", function() {
+quizAttemptSchema.pre("validate", function() {
   if (this.score > this.totalQuestions) this.invalidate("score", "Score cannot exceed total questions");
 });
-quizAttemptSchema2.index({ userId: 1, lessonSlug: 1, attemptedAt: -1 });
-var QuizAttempt = model6("QuizAttempt", quizAttemptSchema2);
+quizAttemptSchema.index({ userId: 1, lessonSlug: 1, attemptedAt: -1 });
+var QuizAttempt = model5("QuizAttempt", quizAttemptSchema);
 
 // src/content/appliedLessons.ts
 var py = String.raw;
@@ -2429,6 +1834,43 @@ function getPublishedModules() {
   }));
 }
 
+// server/src/validators/schemas.ts
+import { z as z2 } from "zod";
+var lessonSlug = z2.string().trim().min(1).max(120).regex(/^[a-z0-9-]+$/);
+var activityDay = z2.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+var progressSchema = z2.object({
+  isCompleted: z2.boolean().optional(),
+  lastSection: z2.string().trim().max(160).nullable().optional(),
+  day: activityDay.optional()
+});
+var noteSchema = z2.object({ content: z2.string().max(2e4) });
+var quizAttemptSchema2 = z2.object({ lessonSlug, selectedIndex: z2.number().int().nonnegative() });
+var accessedSchema = z2.object({ day: activityDay.optional() });
+var importProgressSchema = z2.object({
+  completed: z2.array(lessonSlug).max(500).default([]),
+  bookmarks: z2.array(lessonSlug).max(500).default([]),
+  notes: z2.record(lessonSlug, z2.string().max(2e4)).default({}),
+  activity: z2.array(activityDay).max(3660).default([]),
+  lastLesson: lessonSlug.optional()
+});
+var listQuerySchema = z2.object({ page: z2.coerce.number().int().min(1).default(1), limit: z2.coerce.number().int().min(1).max(100).default(20) });
+function parseSlug(value) {
+  return lessonSlug.parse(value);
+}
+
+// server/src/middleware/validate.ts
+function validateBody(schema2) {
+  return (request, _response, next) => {
+    const result = schema2.safeParse(request.body);
+    if (!result.success) {
+      next(result.error);
+      return;
+    }
+    request.body = result.data;
+    next();
+  };
+}
+
 // server/src/routes/progress.ts
 var progressRouter = Router2();
 progressRouter.use(authenticate);
@@ -2626,7 +2068,7 @@ import { Router as Router5 } from "express";
 import { Types as Types2 } from "mongoose";
 var quizRouter = Router5();
 quizRouter.use(authenticate);
-quizRouter.post("/", validateBody(quizAttemptSchema), async (request, response) => {
+quizRouter.post("/", validateBody(quizAttemptSchema2), async (request, response) => {
   const { lessonSlug: lessonSlug2, selectedIndex } = request.body;
   const lesson = findPublishedLesson(lessonSlug2);
   if (!lesson) throw new HttpError(404, "Published lesson not found");
@@ -2683,17 +2125,22 @@ app.use(cors({
   allowedHeaders: ["Content-Type", "Authorization"]
 }));
 app.use(express.json({ limit: "256kb" }));
-app.use(cookieParser());
 app.get("/api/health", (_request, response) => {
   const database = databaseStatus();
   response.status(database.database === "connected" ? 200 : 503).json({ data: {
     status: database.database === "connected" ? "ok" : "degraded",
     ...database,
-    google: env.googleConfigured,
-    email: env.emailConfigured
+    auth: env.clerkConfigured ? "clerk" : "not-configured"
   } });
 });
-app.use("/api", rateLimit2({ windowMs: 6e4, limit: 180, standardHeaders: "draft-8", legacyHeaders: false, message: { error: "Too many requests. Please slow down and try again shortly." } }));
+app.use("/api", rateLimit({ windowMs: 6e4, limit: 180, standardHeaders: "draft-8", legacyHeaders: false, message: { error: "Too many requests. Please slow down and try again shortly." } }));
+if (env.clerkConfigured) {
+  app.use("/api", clerkMiddleware({
+    secretKey: env.CLERK_SECRET_KEY,
+    publishableKey: env.CLERK_PUBLISHABLE_KEY,
+    authorizedParties: env.NODE_ENV === "production" ? trustedOriginList() : void 0
+  }));
+}
 app.use("/api/auth", authRouter);
 app.use("/api/progress", progressRouter);
 app.use("/api/bookmarks", bookmarkRouter);

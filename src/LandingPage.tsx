@@ -1,78 +1,28 @@
-import { useState, type FormEvent } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
+import { SignIn } from '@clerk/react'
 import {
   ArrowRight,
   BookOpen,
+  Cloud,
   FlaskConical,
   Layers3,
   LoaderCircle,
   Moon,
   ShieldCheck,
   Sun,
-  UserCheck
 } from 'lucide-react'
-import { useAuth } from './AuthProvider'
-import { ApiError } from './api'
-import { GoogleButton } from './GoogleButton'
+import { useAuth, type Theme } from './AuthProvider'
 import { lessons } from './content/lessons'
 
 interface LandingPageProps {
-  theme: 'light' | 'dark'
-  setTheme: (theme: 'light' | 'dark') => void
-}
-
-function errorMessage(error: unknown) {
-  if (error instanceof ApiError) return error.message
-  return 'The request could not be completed. Please try again.'
+  theme: Theme
+  setTheme: (theme: Theme) => void
 }
 
 export function LandingPage({ theme, setTheme }: LandingPageProps) {
-  const { status, user, login, signup, logout } = useAuth()
+  const { status, user, configured: clerkConfigured, unavailable, logout } = useAuth()
+  const configured = clerkConfigured && !unavailable
   const navigate = useNavigate()
-
-  const [tab, setTab] = useState<'signin' | 'signup'>('signin')
-  const [name, setName] = useState('')
-  const [email, setEmail] = useState('')
-  const [password, setPassword] = useState('')
-  const [confirmPassword, setConfirmPassword] = useState('')
-
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
-  const [successMessage, setSuccessMessage] = useState('')
-
-  const handleSignIn = async (e: FormEvent) => {
-    e.preventDefault()
-    setBusy(true)
-    setError('')
-    setSuccessMessage('')
-    try {
-      await login(email, password)
-      navigate('/overview')
-    } catch (err) {
-      setError(errorMessage(err))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const handleSignUp = async (e: FormEvent) => {
-    e.preventDefault()
-    setBusy(true)
-    setError('')
-    setSuccessMessage('')
-    try {
-      const res = await signup(name, email, password, confirmPassword)
-      if (res.requiresEmailVerification) {
-        setSuccessMessage('Account created! Please check your email to verify before signing in.')
-      } else {
-        navigate('/overview')
-      }
-    } catch (err) {
-      setError(errorMessage(err))
-    } finally {
-      setBusy(false)
-    }
-  }
 
   return (
     <div className="landing-root">
@@ -98,7 +48,7 @@ export function LandingPage({ theme, setTheme }: LandingPageProps) {
           <div className="landing-nav-actions">
             <button
               className="landing-theme-toggle"
-              aria-label="Toggle theme"
+              aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
               onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
             >
               {theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}
@@ -112,12 +62,15 @@ export function LandingPage({ theme, setTheme }: LandingPageProps) {
                 Go to Studio <ArrowRight size={14} />
               </button>
             ) : (
-              <button
-                className="landing-ghost-btn"
-                onClick={() => navigate('/overview')}
-              >
-                Explore as Guest
-              </button>
+              <>
+                {configured && status === 'guest' && <Link to="/login" className="landing-nav-link landing-signin-link">Sign in</Link>}
+                <button
+                  className="landing-ghost-btn"
+                  onClick={() => navigate('/overview')}
+                >
+                  Explore as Guest
+                </button>
+              </>
             )}
           </div>
         </div>
@@ -171,12 +124,11 @@ export function LandingPage({ theme, setTheme }: LandingPageProps) {
           <div className="landing-auth-wrapper">
             <div className="landing-auth-card">
               {status === 'authenticated' && user ? (
-                /* Authenticated State */
                 <div className="landing-auth-active">
                   <div className="landing-active-user-header">
-                    <div className="landing-active-avatar">
-                      {user.name.slice(0, 1).toUpperCase()}
-                    </div>
+                    {user.avatarUrl
+                      ? <img src={user.avatarUrl} alt="" className="landing-active-avatar avatar-image" />
+                      : <div className="landing-active-avatar">{user.name.slice(0, 1).toUpperCase()}</div>}
                     <div>
                       <span className="landing-active-eyebrow">WELCOME BACK</span>
                       <h3 className="landing-active-name">{user.name}</h3>
@@ -185,196 +137,41 @@ export function LandingPage({ theme, setTheme }: LandingPageProps) {
                   </div>
 
                   <div className="landing-active-status-row">
-                    <span className="landing-badge-verified">
-                      <UserCheck size={12} /> {user.emailVerified ? 'Verified Account' : 'Account Active'}
-                    </span>
-                    <span className="landing-active-meta">Cloud Synced</span>
+                    <span className="landing-badge-verified"><Cloud size={12} /> Progress syncs to your account</span>
                   </div>
 
                   <div className="landing-active-actions">
-                    <button
-                      className="button button-dark landing-submit-btn"
-                      onClick={() => navigate('/overview')}
-                    >
+                    <button className="button button-dark landing-submit-btn" onClick={() => navigate('/overview')}>
                       Open Learning Studio <ArrowRight size={15} />
                     </button>
-                    <button
-                      className="landing-ghost-btn"
-                      style={{ width: '100%', marginTop: '8px' }}
-                      onClick={() => void logout()}
-                    >
-                      Sign Out
+                    <button className="landing-ghost-btn landing-signout-btn" onClick={() => void logout()}>
+                      Sign out
                     </button>
                   </div>
                 </div>
+              ) : status === 'loading' ? (
+                <div className="landing-auth-loading" role="status"><LoaderCircle size={18} className="auth-spinner" /> Checking your session…</div>
+              ) : configured ? (
+                <div className="landing-auth-clerk">
+                  {/* One form for both: an unknown email continues into sign-up. */}
+                  <SignIn routing="hash" withSignUp fallback={<div className="landing-auth-loading"><LoaderCircle size={18} className="auth-spinner" /></div>} />
+                </div>
               ) : (
-                /* Unauthenticated: Clean Sign In / Sign Up Form */
-                <>
-                  <div className="landing-auth-tabs" role="tablist">
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={tab === 'signin'}
-                      className={`landing-auth-tab ${tab === 'signin' ? 'landing-auth-tab-active' : ''}`}
-                      onClick={() => { setTab('signin'); setError(''); setSuccessMessage('') }}
-                    >
-                      Sign In
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={tab === 'signup'}
-                      className={`landing-auth-tab ${tab === 'signup' ? 'landing-auth-tab-active' : ''}`}
-                      onClick={() => { setTab('signup'); setError(''); setSuccessMessage('') }}
-                    >
-                      Create Account
-                    </button>
-                  </div>
-
-                  <div className="landing-auth-body">
-                    {/* Google OAuth Quick Sign In */}
-                    <GoogleButton returnTo="/overview" className="landing-google-btn" />
-
-                    <div className="auth-divider landing-divider">
-                      <span>or continue with email</span>
-                    </div>
-
-                    {error && (
-                      <div className="auth-message auth-message-error" role="alert">
-                        {error}
-                      </div>
-                    )}
-
-                    {successMessage && (
-                      <div className="auth-message auth-message-success" role="status">
-                        {successMessage}
-                      </div>
-                    )}
-
-                    {tab === 'signin' ? (
-                      /* Sign In Form */
-                      <form className="landing-form" onSubmit={handleSignIn}>
-                        <div className="landing-field">
-                          <label htmlFor="landing-email">Email</label>
-                          <input
-                            id="landing-email"
-                            type="email"
-                            required
-                            autoComplete="email"
-                            placeholder="name@example.com"
-                            value={email}
-                            onChange={(e) => setEmail(e.target.value)}
-                          />
-                        </div>
-
-                        <div className="landing-field">
-                          <div className="landing-label-row">
-                            <label htmlFor="landing-password">Password</label>
-                            <Link to="/forgot-password" className="landing-forgot-link">
-                              Forgot?
-                            </Link>
-                          </div>
-                          <input
-                            id="landing-password"
-                            type="password"
-                            required
-                            autoComplete="current-password"
-                            placeholder="Your password"
-                            value={password}
-                            onChange={(e) => setPassword(e.target.value)}
-                          />
-                        </div>
-
-                        <button
-                          className="button button-dark landing-submit-btn"
-                          type="submit"
-                          disabled={busy}
-                        >
-                          {busy && <LoaderCircle size={15} className="auth-spinner" />}
-                          Sign in to Studio <ArrowRight size={14} />
-                        </button>
-                      </form>
-                    ) : (
-                      /* Sign Up Form */
-                      <form className="landing-form" onSubmit={handleSignUp}>
-                        <div className="landing-field">
-                          <label htmlFor="signup-name">Full name</label>
-                          <input
-                            id="signup-name"
-                            type="text"
-                            required
-                            maxLength={100}
-                            placeholder="Ada Lovelace"
-                            value={name}
-                            onChange={(e) => setName(e.target.value)}
-                          />
-                        </div>
-
-                        <div className="landing-field">
-                          <label htmlFor="signup-email">Email</label>
-                          <input
-                            id="signup-email"
-                            type="email"
-                            required
-                            autoComplete="email"
-                            placeholder="name@example.com"
-                            value={email}
-                            onChange={(e) => setEmail(e.target.value)}
-                          />
-                        </div>
-
-                        <div className="landing-field">
-                          <label htmlFor="signup-password">
-                            Password <small>(min 12 characters)</small>
-                          </label>
-                          <input
-                            id="signup-password"
-                            type="password"
-                            required
-                            minLength={12}
-                            autoComplete="new-password"
-                            placeholder="At least 12 characters"
-                            value={password}
-                            onChange={(e) => setPassword(e.target.value)}
-                          />
-                        </div>
-
-                        <div className="landing-field">
-                          <label htmlFor="signup-confirm">Confirm password</label>
-                          <input
-                            id="signup-confirm"
-                            type="password"
-                            required
-                            minLength={12}
-                            autoComplete="new-password"
-                            placeholder="Confirm your password"
-                            value={confirmPassword}
-                            onChange={(e) => setConfirmPassword(e.target.value)}
-                          />
-                        </div>
-
-                        <button
-                          className="button button-dark landing-submit-btn"
-                          type="submit"
-                          disabled={busy}
-                        >
-                          {busy && <LoaderCircle size={15} className="auth-spinner" />}
-                          Create Account <ArrowRight size={14} />
-                        </button>
-                      </form>
-                    )}
-
-                    <div className="landing-guest-fallback">
-                      <button
-                        type="button"
-                        onClick={() => navigate('/overview')}
-                        className="landing-guest-link"
-                      >
-                        Skip for now and continue as guest →
-                      </button>
-                    </div>
-                  </div>
-                </>
+                <div className="landing-auth-guest">
+                  <span className="landing-active-eyebrow">NO ACCOUNT NEEDED</span>
+                  <h3 className="landing-active-name">Start learning right now.</h3>
+                  <p>Every lesson, lab, and project is open. Your progress, bookmarks, and notes are kept on this device.</p>
+                  <button className="button button-dark landing-submit-btn" onClick={() => navigate('/overview')}>
+                    Open Learning Studio <ArrowRight size={15} />
+                  </button>
+                </div>
+              )}
+              {status !== 'authenticated' && configured && (
+                <div className="landing-guest-fallback">
+                  <button type="button" onClick={() => navigate('/overview')} className="landing-guest-link">
+                    Skip for now and continue as a guest →
+                  </button>
+                </div>
               )}
             </div>
           </div>

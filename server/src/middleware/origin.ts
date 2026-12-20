@@ -1,6 +1,4 @@
-import type { Request, RequestHandler } from 'express'
 import { env } from '../config/env.js'
-import { HttpError } from './errorHandler.js'
 
 // Only this project's own hosts. A blanket *.vercel.app rule would also trust other people's deployments.
 const trustedOrigins = new Set(
@@ -18,19 +16,7 @@ export function isTrustedOrigin(origin: string) {
   return env.NODE_ENV !== 'production' && /^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(origin)
 }
 
-function isSameOrigin(request: Request, origin: string) {
-  try {
-    return new URL(origin).host === request.get('host')
-  } catch {
-    return false
-  }
-}
-
-export const requireClientOrigin: RequestHandler = (request, _response, next) => {
-  const origin = request.get('origin')
-  if (!origin || !(isTrustedOrigin(origin) || isSameOrigin(request, origin))) {
-    next(new HttpError(403, 'Request origin is not allowed'))
-    return
-  }
-  next()
+/** Origins allowed to call the API and to present Clerk session tokens (checked against the token's azp claim). */
+export function trustedOriginList() {
+  return [...trustedOrigins]
 }

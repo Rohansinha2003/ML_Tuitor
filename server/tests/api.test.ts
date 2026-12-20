@@ -4,20 +4,14 @@ import { Types } from 'mongoose'
 import { Bookmark } from '../src/models/Bookmark.js'
 import { LessonProgress } from '../src/models/LessonProgress.js'
 import { QuizAttempt } from '../src/models/QuizAttempt.js'
-import { User } from '../src/models/User.js'
 
 process.env.PORT = '5000'
 process.env.NODE_ENV = 'test'
 process.env.MONGODB_URI = 'mongodb://127.0.0.1:27017/deepnova-test'
 process.env.CLIENT_ORIGIN = 'http://localhost:5173'
-process.env.JWT_ACCESS_SECRET = 'test-access-secret-that-is-more-than-thirty-two-bytes'
-process.env.JWT_REFRESH_SECRET = 'test-refresh-secret-that-is-more-than-thirty-two-bytes'
-process.env.COOKIE_SECURE = 'false'
-process.env.SMTP_USER = ''
-process.env.SMTP_PASSWORD = ''
-process.env.EMAIL_FROM = ''
-process.env.GOOGLE_CLIENT_ID = ''
-process.env.GOOGLE_CLIENT_SECRET = ''
+process.env.CLERK_SECRET_KEY = ''
+process.env.CLERK_PUBLISHABLE_KEY = ''
+process.env.VITE_CLERK_PUBLISHABLE_KEY = ''
 
 let app: (typeof import('../src/app.js'))['app']
 beforeAll(async () => {
@@ -27,7 +21,7 @@ beforeAll(async () => {
 describe('API security boundaries', () => {
   it('reports degraded health when the database is not connected', async () => {
     const response = await request(app).get('/api/health').expect(503)
-    expect(response.body.data).toMatchObject({ status: 'degraded', database: 'disconnected', google: false, email: false })
+    expect(response.body.data).toMatchObject({ status: 'degraded', database: 'disconnected', auth: 'not-configured' })
   })
 
   it('only trusts its own origins for credentialed requests', async () => {
@@ -38,40 +32,14 @@ describe('API security boundaries', () => {
     expect(isTrustedOrigin('https://ml-tuitor.vercel.app.evil.com')).toBe(false)
   })
 
-  it('accepts a same-origin refresh attempt and rejects other origins', async () => {
-    await request(app).post('/api/auth/refresh').set('Origin', 'https://attacker.vercel.app').expect(403)
-    await request(app).post('/api/auth/refresh').set('Origin', 'http://localhost:5173').expect(401)
+  it('explains that accounts are unavailable when Clerk is not configured', async () => {
+    const response = await request(app).get('/api/progress').expect(503)
+    expect(response.body.error).toMatch(/not configured/)
   })
 
-  it('sends Google sign-in back to the login page when it is not configured', async () => {
-    const response = await request(app).get('/api/auth/google').expect(302)
-    expect(response.headers.location).toBe('http://localhost:5173/login?error=google_unavailable')
-  })
-
-  it('rejects private progress requests without an access token', async () => {
-    const response = await request(app).get('/api/progress').expect(401)
-    expect(response.body.error).toBe('Authentication required')
-  })
-
-  it('validates signup before any database operation', async () => {
-    const response = await request(app).post('/api/auth/signup').send({
-      name: 'Learner', email: 'not-an-email', password: 'short', confirmPassword: 'different',
-    }).expect(400)
-    expect(response.body.error).toBe('Invalid request')
-    expect(response.body.details.length).toBeGreaterThan(0)
-  })
-
-  it('reports missing SMTP configuration for password reset', async () => {
-    const response = await request(app).post('/api/auth/forgot-password').send({ email: 'unknown@example.com' }).expect(503)
-    expect(response.body.error).toBe('Password reset email is not configured on the server')
-  })
-
-  it('rejects refresh-cookie operations without the configured origin', async () => {
-    await request(app).post('/api/auth/refresh').expect(403)
-  })
-
-  it('does not select password hashes by default', () => {
-    expect(User.schema.path('passwordHash').options.select).toBe(false)
+  it('no longer serves the old password and Google endpoints', async () => {
+    await request(app).post('/api/auth/login').send({ email: 'a@example.com', password: 'x' }).expect(404)
+    await request(app).get('/api/auth/google').expect(404)
   })
 
   it('enforces per-user progress and bookmark uniqueness in schema indexes', () => {

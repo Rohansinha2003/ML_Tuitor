@@ -1,7 +1,7 @@
 // Checks every external service in server/.env against the real provider and prints what to fix.
 // Read-only: it sends no email, creates no data, and never prints secret values.
 import mongoose from 'mongoose'
-import nodemailer from 'nodemailer'
+import { createClerkClient } from '@clerk/express'
 import { env } from '../src/config/env.js'
 
 let failures = 0
@@ -29,53 +29,31 @@ async function checkDatabase() {
   }
 }
 
-async function checkGoogle() {
-  console.log('Google sign-in')
-  if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET) return skip('credentials', 'GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET are empty')
-  const token = await fetch('https://oauth2.googleapis.com/token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ code: 'check-env-probe', client_id: env.GOOGLE_CLIENT_ID, client_secret: env.GOOGLE_CLIENT_SECRET, redirect_uri: env.GOOGLE_CALLBACK_URL, grant_type: 'authorization_code' }),
-  })
-  const { error } = await token.json() as { error?: string }
-  if (error === 'invalid_grant') pass('client ID and secret accepted')
-  else fail('client ID and secret', `Google answered "${error}". Copy both values again from the OAuth client in Google Cloud Console.`)
-
-  const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth')
-  authUrl.search = new URLSearchParams({ client_id: env.GOOGLE_CLIENT_ID, redirect_uri: env.GOOGLE_CALLBACK_URL, response_type: 'code', scope: 'openid email profile', state: 'check-env' }).toString()
-  const auth = await fetch(authUrl, { redirect: 'manual', headers: { 'User-Agent': 'Mozilla/5.0 Chrome/130 Safari/537.36' } })
-  const target = new URL(auth.headers.get('location') ?? 'https://accounts.google.com/', 'https://accounts.google.com')
-  const reason = Buffer.from(target.searchParams.get('authError') ?? '', 'base64url').toString('latin1')
-  if (reason.includes('redirect_uri_mismatch')) {
-    fail(`redirect URI ${env.GOOGLE_CALLBACK_URL}`, 'Not registered. Add it exactly under Google Cloud Console → APIs & Services → Credentials → your OAuth client → Authorized redirect URIs.')
-  } else if (target.pathname.includes('/error')) {
-    fail('authorization request', `Google rejected it: ${reason.replace(/[^\x20-\x7e]+/g, ' ').trim().slice(0, 160)}`)
-  } else {
-    pass('redirect URI registered', env.GOOGLE_CALLBACK_URL)
-  }
-}
-
-async function checkEmail() {
-  console.log('Email (SMTP)')
-  if (!env.emailConfigured) return skip('SMTP', 'not fully configured; signups skip email verification and password reset is off')
+async function checkClerk() {
+  console.log('Clerk')
+  if (!env.CLERK_SECRET_KEY) fail('CLERK_SECRET_KEY', 'Empty. Copy it from Clerk Dashboard → Configure → API keys.')
+  if (!env.CLERK_PUBLISHABLE_KEY) fail('CLERK_PUBLISHABLE_KEY', 'Empty. Set CLERK_PUBLISHABLE_KEY (or VITE_CLERK_PUBLISHABLE_KEY) from the same page.')
+  if (!env.clerkConfigured) return
+  const secretMode = env.CLERK_SECRET_KEY!.startsWith('sk_live_') ? 'live' : 'test'
+  const publishableMode = env.CLERK_PUBLISHABLE_KEY!.startsWith('pk_live_') ? 'live' : 'test'
+  if (secretMode !== publishableMode) fail('key pair', `The secret key is a ${secretMode} key but the publishable key is a ${publishableMode} key. Use both from the same instance.`)
+  else pass('key pair', `${secretMode} instance`)
+  if (env.NODE_ENV === 'production' && secretMode === 'test') console.log('  note  development keys in production show a Clerk development banner and have usage limits')
   try {
-    await nodemailer.createTransport({ host: env.SMTP_HOST, port: env.SMTP_PORT, secure: env.SMTP_PORT === 465, requireTLS: env.SMTP_PORT !== 465, auth: { user: env.SMTP_USER, pass: env.SMTP_PASSWORD }, connectionTimeout: 8_000 }).verify()
-    pass('login accepted')
+    const { totalCount } = await createClerkClient({ secretKey: env.CLERK_SECRET_KEY }).users.getUserList({ limit: 1 })
+    pass('secret key accepted', `${totalCount} user(s)`)
   } catch (error) {
-    fail('login', `Use a Google App Password, not your account password. (${(error as { code?: string }).code ?? 'unknown error'})`)
+    fail('secret key', `Clerk rejected it. Copy it again from Clerk Dashboard → Configure → API keys. (${(error as { status?: number }).status ?? 'network error'})`)
   }
 }
 
 function checkApp() {
   console.log('App')
   pass('CLIENT_ORIGIN', env.CLIENT_ORIGIN)
-  if (env.JWT_ACCESS_SECRET === env.JWT_REFRESH_SECRET) fail('JWT secrets', 'JWT_ACCESS_SECRET and JWT_REFRESH_SECRET must differ.')
-  else pass('JWT secrets are distinct')
 }
 
 checkApp()
 await checkDatabase()
-await checkGoogle()
-await checkEmail()
+await checkClerk()
 console.log(failures ? `\n${failures} problem(s) to fix.` : '\nEverything checks out.')
 process.exit(failures ? 1 : 0)

@@ -1,11 +1,11 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react'
-import { BrowserRouter, Link, NavLink, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
-import { ArrowRight, BookOpen, Command, Compass, FlaskConical, GraduationCap, Layers3, Menu, Moon, Search, Sun, X, Code2, Sparkles } from 'lucide-react'
+import { BrowserRouter, Link, Navigate, NavLink, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
+import { UserButton } from '@clerk/react'
+import { ArrowRight, BookOpen, Command, LoaderCircle, Compass, FlaskConical, GraduationCap, Layers3, Menu, Moon, Search, Sun, X, Code2, Sparkles } from 'lucide-react'
 import { lessons, lessonSearchText } from './content/lessons'
 import { LearningProvider, useLearning } from './state'
-import { AuthProvider } from './AuthProvider'
+import { AuthProvider, useAuth, type Theme } from './AuthProvider'
 import { LandingPage } from './LandingPage'
-import { useAuth } from './AuthProvider'
 
 const loadPages = () => import('./pages')
 const loadAuthPages = () => import('./AuthPages')
@@ -21,18 +21,21 @@ const NotFoundPage = lazy(() => loadPages().then((page) => ({ default: () => <pa
 const PlaygroundLab = lazy(() => import('./PlaygroundLab').then((page) => ({ default: page.PlaygroundLab })))
 const LoginPage = lazy(() => loadAuthPages().then((page) => ({ default: page.LoginPage })))
 const SignupPage = lazy(() => loadAuthPages().then((page) => ({ default: page.SignupPage })))
-const ForgotPasswordPage = lazy(() => loadAuthPages().then((page) => ({ default: page.ForgotPasswordPage })))
-const ResetPasswordPage = lazy(() => loadAuthPages().then((page) => ({ default: page.ResetPasswordPage })))
-const VerifyEmailPage = lazy(() => loadAuthPages().then((page) => ({ default: page.VerifyEmailPage })))
 const ProfilePage = lazy(() => loadAuthPages().then((page) => ({ default: page.ProfilePage })))
 const ProtectedRoute = lazy(() => loadAuthPages().then((page) => ({ default: page.ProtectedRoute })))
 
-function App() {
-  return <AuthProvider><LearningProvider><BrowserRouter><AppFrame /></BrowserRouter></LearningProvider></AuthProvider>
+function initialTheme(): Theme {
+  const saved = localStorage.getItem('deepnova-theme') ?? localStorage.getItem('mlverse-theme')
+  if (saved === 'dark' || saved === 'light') return saved
+  return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
 }
 
-function AppFrame() {
-  const [theme, setTheme] = useState<'light' | 'dark'>(() => (localStorage.getItem('deepnova-theme') ?? localStorage.getItem('mlverse-theme')) === 'dark' ? 'dark' : 'light')
+function App() {
+  const [theme, setTheme] = useState<Theme>(initialTheme)
+  return <BrowserRouter><AuthProvider theme={theme}><LearningProvider><AppFrame theme={theme} setTheme={setTheme} /></LearningProvider></AuthProvider></BrowserRouter>
+}
+
+function AppFrame({ theme, setTheme }: { theme: Theme; setTheme: (theme: Theme) => void }) {
   const [menuOpen, setMenuOpen] = useState(false)
   const [searchOpen, setSearchOpen] = useState(false)
   const auth = useAuth()
@@ -75,17 +78,30 @@ function AppFrame() {
       <div className="course-links">{lessons.slice(0, 4).map((lesson, index) => <Link to={`/lesson/${lesson.slug}`} className="course-link" key={lesson.slug}><span className={`course-dot dot-${index + 1}`} /><span className="course-title">{lesson.title}</span><span className="course-count">{lesson.number}</span></Link>)}</div>
       <div className="sidebar-spacer" />
       <div className="sidebar-footnote"><span>✳</span> Built for curious minds.</div>
-      <div className="sidebar-profile"><Link to={auth.user ? '/profile' : '/login'} className="sidebar-profile-link"><span className="profile-avatar">{auth.user ? auth.user.name.slice(0, 1).toUpperCase() : 'L'}</span><span><b>{auth.user?.name ?? 'Guest learner'}</b><small>{auth.status === 'loading' ? 'Restoring session…' : auth.user ? (learning.syncStatus === 'error' ? 'Sync problem' : 'Synced account') : 'Local progress'}</small></span></Link><button aria-label="Toggle color theme" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}</button></div>
+      <div className="sidebar-profile"><Link to={auth.user ? '/profile' : '/login'} className="sidebar-profile-link"><Avatar user={auth.user} className="profile-avatar" /><span><b>{auth.user?.name ?? 'Guest learner'}</b><small>{auth.status === 'loading' ? 'Restoring session…' : auth.user ? (learning.syncStatus === 'error' ? 'Sync problem' : learning.syncStatus === 'synced' ? 'Synced to your account' : 'Syncing…') : auth.configured && !auth.unavailable ? 'Sign in to sync' : 'Saved on this device'}</small></span></Link><button aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'} onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}</button></div>
     </aside>
     {menuOpen && <button className="sidebar-scrim" aria-label="Close navigation" onClick={() => setMenuOpen(false)} />}
     <main className="main-shell">
-      <header className="topbar"><button className="mobile-menu icon-button" aria-label="Open navigation" onClick={() => setMenuOpen(true)}><Menu size={19} /></button><div className="breadcrumbs"><span>DEEPNOVA</span><span>/</span><b>LEARNING STUDIO</b></div><button className="global-search" onClick={() => setSearchOpen(true)}><Search size={16} /><span>Search lessons, ideas...</span><kbd><Command size={11} /> K</kbd></button><button className="top-theme icon-button" aria-label="Toggle color theme" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? <Sun size={17} /> : <Moon size={17} />}</button>{auth.status === 'authenticated' ? <Link to="/profile" className="auth-nav-link">{auth.user?.name.split(' ')[0]}</Link> : auth.status === 'guest' ? <Link to="/login" className="auth-nav-link">Sign in</Link> : <span className="auth-status" role="status">Checking session</span>}<span className="top-avatar">{auth.user ? auth.user.name.slice(0, 1).toUpperCase() : 'L'}</span></header>
+      <header className="topbar"><button className="mobile-menu icon-button" aria-label="Open navigation" onClick={() => setMenuOpen(true)}><Menu size={19} /></button><div className="breadcrumbs"><span>DEEPNOVA</span><span>/</span><b>LEARNING STUDIO</b></div><button className="global-search" onClick={() => setSearchOpen(true)}><Search size={16} /><span>Search lessons, ideas...</span><kbd><Command size={11} /> K</kbd></button><button className="top-theme icon-button" aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'} onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? <Sun size={17} /> : <Moon size={17} />}</button><AccountControl /></header>
       {learning.error && <div className="sync-notice" role="alert"><span>{learning.error}</span><button type="button" aria-label="Dismiss message" onClick={learning.clearError}><X size={14} /></button></div>}
-      <Suspense fallback={<div className="page-content auth-loading" role="status">Loading…</div>}><Routes><Route path="/overview" element={<Dashboard />} /><Route path="/curriculum" element={<Curriculum />} /><Route path="/lesson/:slug" element={<LessonPage />} /><Route path="/playground" element={<PlaygroundLab />} /><Route path="/search" element={<SearchPage />} /><Route path="/projects" element={<ProjectsPage />} /><Route path="/projects/:slug" element={<ProjectDetailPage />} /><Route path="/interviews" element={<InterviewPage />} /><Route path="/revision" element={<RevisionPage />} /><Route path="/login" element={<LoginPage />} /><Route path="/signup" element={<SignupPage />} /><Route path="/forgot-password" element={<ForgotPasswordPage />} /><Route path="/reset-password" element={<ResetPasswordPage />} /><Route path="/verify-email" element={<VerifyEmailPage />} /><Route path="/profile" element={<ProtectedRoute><ProfilePage /></ProtectedRoute>} /><Route path="*" element={<NotFoundPage />} /></Routes></Suspense>
+      <Suspense fallback={<div className="page-content auth-loading" role="status">Loading…</div>}><Routes><Route path="/overview" element={<Dashboard />} /><Route path="/curriculum" element={<Curriculum />} /><Route path="/lesson/:slug" element={<LessonPage />} /><Route path="/playground" element={<PlaygroundLab />} /><Route path="/search" element={<SearchPage />} /><Route path="/projects" element={<ProjectsPage />} /><Route path="/projects/:slug" element={<ProjectDetailPage />} /><Route path="/interviews" element={<InterviewPage />} /><Route path="/revision" element={<RevisionPage />} /><Route path="/login/*" element={<LoginPage />} /><Route path="/signup/*" element={<SignupPage />} /><Route path="/profile/*" element={<ProtectedRoute><ProfilePage /></ProtectedRoute>} />{['/forgot-password', '/reset-password', '/verify-email'].map((path) => <Route key={path} path={path} element={<Navigate to="/login" replace />} />)}<Route path="*" element={<NotFoundPage />} /></Routes></Suspense>
       <footer className="app-footer"><span>DEEPNOVA <i>·</i> Learn by understanding</span><span>Made for the long way in.</span></footer>
     </main>
     {searchOpen && <CommandSearch close={() => setSearchOpen(false)} openLesson={openLesson} />}
   </div>
+}
+
+function Avatar({ user, className }: { user: { name: string; avatarUrl: string | null } | null; className: string }) {
+  if (user?.avatarUrl) return <img src={user.avatarUrl} alt="" className={`${className} avatar-image`} />
+  return <span className={className}>{user ? user.name.slice(0, 1).toUpperCase() : 'G'}</span>
+}
+
+function AccountControl() {
+  const auth = useAuth()
+  if (auth.status === 'loading') return <span className="auth-status top-account" role="status" aria-label="Checking your session"><LoaderCircle size={16} className="auth-spinner" /></span>
+  if (auth.status === 'authenticated') return <div className="top-account"><UserButton userProfileUrl="/profile" userProfileMode="navigation" /></div>
+  if (!auth.configured || auth.unavailable) return null
+  return <div className="top-account"><Link to="/login" className="auth-nav-link">Sign in</Link><Link to="/signup" className="button button-dark top-signup">Create account</Link></div>
 }
 
 function SidebarLink({ to, icon, label }: { to: string; icon: React.ReactNode; label: string }) {
